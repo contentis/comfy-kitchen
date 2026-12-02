@@ -1,17 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-# http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Modified by Comfy Kitchen.
+
 """Host entry of the preparation of the tcgen05 FP8-PV kernel: the host function turns raw BF16 q, k, v into its operands.
 
 One TVM-FFI host function per device launches the kernel chain on the current stream (_make_host), with caller-provided scratch. Nothing reads a device value back, so the chain captures into a CUDA graph.
