@@ -16,10 +16,10 @@ import cutlass.cute as cute
 import cutlass.utils as utils
 from cutlass import Float32, Int32, Int64, Uint32
 
-from ...common.expmath import bf16_f32, bf16x2, e4m3x4, f2u, pow2_ceil_448, warp_max
-from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector
-from ...constants import KEY_TILE, V_MEAN_HEADROOM
-from ..prep.basis import GMAX_V
+from ..common.expmath import bf16_f32, bf16x2, e4m3x4, f2u, pow2_ceil_448, warp_max
+from ..common.mem import gptr, load_invariant, load_vector, sptr, store_vector
+from ..constants import KEY_TILE, V_MEAN_HEADROOM
+from .basis import GMAX_V
 
 V_BLOCK = KEY_TILE  # keys per mean: one KV tile of the attention
 V_THREADS = 256

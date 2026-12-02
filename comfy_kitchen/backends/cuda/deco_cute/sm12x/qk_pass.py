@@ -8,10 +8,10 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint8, Uint16, Uint32
 from cutlass.utils import SmemAllocator
 
-from ...common.expmath import bf16x2, f2u, nvfp4_block_scale, warp_max
-from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector
-from ...constants import QK_CHANNELS, QK_SCALE_ATOMS, QPRE
-from ..ptx import (
+from ..common.expmath import bf16x2, f2u, nvfp4_block_scale, warp_max
+from ..common.mem import gptr, load_invariant, load_vector, sptr, store_vector
+from ..constants import QK_CHANNELS, QK_SCALE_ATOMS, QPRE
+from .ptx import (
     e2m1x2_to_f32x2,
     f32x4_to_e2m1x4,
     ld_global_nc_b32_hint_pred,

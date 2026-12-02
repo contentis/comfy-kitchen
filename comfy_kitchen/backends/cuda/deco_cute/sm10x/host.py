@@ -10,13 +10,13 @@ from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 
 import cuda.bindings.driver as cuda
 
-from .constants import HEAD_DIM
-from .tcgen05.fp8pv.kernel import PingPongAttention
-from .tcgen05.fp8pv.softmax import MIN_SCORE_LOG2
-from .tcgen05.fp8pv.v_pass import V_CTAS_PER_SM, V_THREADS, v_encode_kernel, v_scan_kernel
-from .tcgen05.prep.basis import EIG_THREADS, clear_kernel, eig_kernel
-from .tcgen05.prep.encode import encode_kernel, encode_threads
-from .tcgen05.prep.qk_pass import QK_THREADS, X_STAGES, qk_kernel
+from ..constants import HEAD_DIM
+from .attention import PingPongAttention
+from .softmax import MIN_SCORE_LOG2
+from .v_pass import V_CTAS_PER_SM, V_THREADS, v_encode_kernel, v_scan_kernel
+from .basis import EIG_THREADS, clear_kernel, eig_kernel
+from .encode import encode_kernel, encode_threads
+from .qk_pass import QK_THREADS, X_STAGES, qk_kernel
 
 
 def _gemm_view(t: cute.Tensor) -> cute.Tensor:

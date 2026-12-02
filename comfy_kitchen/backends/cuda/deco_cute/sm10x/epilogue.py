@@ -15,9 +15,9 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32
 
-from ...common.mem import gptr, load_vector, sptr, store_vector
+from ..common.mem import gptr, load_vector, sptr, store_vector
 from types import SimpleNamespace as State
-from ...constants import HEAD_DIM
+from ..constants import HEAD_DIM
 
 
 class EpilogueRole:

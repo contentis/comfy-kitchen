@@ -6,7 +6,7 @@
 
 * V' is in V's own 128 channels: E2M1 codes with one UE4M3 scale per channel and 16 keys, under the power-of-two
   tensor scale v4_scale of max|v - vbar| / 2688; v_mean = vbar / v4_scale. All three go to the tile images.
-* The pass shares the basis launch (prep/basis.py): the launch's spare CTAs scan V for max|v - vbar| (the tensor
+* The pass shares the basis launch (basis.py): the launch's spare CTAs scan V for max|v - vbar| (the tensor
   scale is needed before any code is formed) and, when the launch has room for it, run the pass on the tiles a
   counter hands out (_vpass); v_kernel is the pass as its own launch otherwise.
 """
@@ -18,11 +18,11 @@ from cutlass.cute.typing import Float8E4M3FN
 from cutlass.utils import SmemAllocator
 
 from cutlass.experimental.primitives import FPRoundingMode, SaturationMode, cvt_f32x2_to_f8x2
-from ...common.expmath import RN, bf16_f32, bf16x2, pow2_ceil, u2f
-from ...common.mem import gptr, load_vector, sptr, store_vector
+from ..common.expmath import RN, bf16_f32, bf16x2, pow2_ceil, u2f
+from ..common.mem import gptr, load_vector, sptr, store_vector
 from comfy_kitchen.backends.cuda.cute.ptx import f32x8_to_e2m1x8
-from ...constants import E2M1_MAX, E4M3_MAX, V_MEAN_HEADROOM
-from ..prep.basis import (
+from ..constants import E2M1_MAX, E4M3_MAX, V_MEAN_HEADROOM
+from .basis import (
     EIG_THREADS,
     SM_VSTG,
     basis_cta,
@@ -35,10 +35,10 @@ from ..prep.basis import (
     vpass_tiles,
     vscan_tiles,
 )
-from ..ptx import e4m3_to_f32
-from ..ptx import ld_global_nc_b32_hint_pred
-from ..geometry import STAGE, SVM_OFF, SVSF_OFF, SV_OFF
-from ...constants import key_tiles
+from .ptx import e4m3_to_f32
+from .ptx import ld_global_nc_b32_hint_pred
+from .geometry import STAGE, SVM_OFF, SVSF_OFF, SV_OFF
+from ..constants import key_tiles
 
 
 def v_scale_off(ch):

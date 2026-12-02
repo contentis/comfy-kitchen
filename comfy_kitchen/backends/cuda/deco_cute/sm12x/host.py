@@ -8,12 +8,12 @@ import cutlass.cute as cute
 from cutlass import Int32
 
 from .geometry import NTHREADS, SK_OFF, SKSF_OFF, STAGE
-from .nvfp4pv.kernel import SMEM_BYTES, attn_kernel
-from .nvfp4pv.softmax import MIN_SCORE_LOG2
-from .nvfp4pv.v_pass import V_THREADS, basis_kernel, v_kernel
-from .prep.basis import EIG_THREADS
-from .prep.encode import ENCODE_THREADS, encode_kernel
-from .prep.qk_pass import QK_THREADS, qk_kernel
+from .attention import SMEM_BYTES, attn_kernel
+from .softmax import MIN_SCORE_LOG2
+from .v_pass import V_THREADS, basis_kernel, v_kernel
+from .basis import EIG_THREADS
+from .encode import ENCODE_THREADS, encode_kernel
+from .qk_pass import QK_THREADS, qk_kernel
 
 
 @cute.jit

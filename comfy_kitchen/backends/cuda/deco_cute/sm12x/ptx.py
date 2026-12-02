@@ -159,7 +159,7 @@ def e4m3_to_f32(byte, *, loc=None, ip=None):
     )
 
 
-# the blocks of the softmax (nvfp4pv/softmax.py), down to land32_sum
+# the blocks of the softmax (softmax.py), down to land32_sum
 @dsl_user_op
 def need_vote(bm, thr0, thr1, *, loc=None, ip=None):
     """Eight f32 bm (the block maxima), f32 thr0, thr1 -> i32 warp-uniform 1 if on any lane a bm[2 i] exceeds thr0 or a

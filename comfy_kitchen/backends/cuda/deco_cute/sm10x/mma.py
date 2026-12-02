@@ -8,8 +8,8 @@ import cutlass.cute as cute
 from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.typing import Int32, Int64
 
-from ...common.mem import sptr
-from ..ptx import idesc_bf16, opaque_i32, smem_desc_hi, tc_commit_means, tc_mma_f8f6f4, tc_mma_means
+from ..common.mem import sptr
+from .ptx import idesc_bf16, opaque_i32, smem_desc_hi, tc_commit_means, tc_mma_f8f6f4, tc_mma_means
 
 # means MMA: 128 rows x 128 channels over 16 K slots of BF16 block sums
 MEANS_TILER = (128, 128, 16)

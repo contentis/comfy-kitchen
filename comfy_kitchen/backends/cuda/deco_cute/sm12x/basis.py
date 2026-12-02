@@ -11,10 +11,10 @@ from cutlass import Float32, Int16, Int32, Int64, Uint16, Uint32
 from cutlass.utils import SmemAllocator
 
 from cutlass.experimental.primitives import MMALayout, ldmatrix, nanosleep
-from ...common.expmath import bf16_f32, f2u, hash01, project_basis, stage_hadamard, u2f, warp_max, warp_sum
-from ...common.mem import cp_async16, gptr, load_invariant, load_vector, sptr, store_vector
+from ..common.expmath import bf16_f32, f2u, hash01, project_basis, stage_hadamard, u2f, warp_max, warp_sum
+from ..common.mem import cp_async16, gptr, load_invariant, load_vector, sptr, store_vector
 from types import SimpleNamespace as State
-from ..ptx import ld_global_nc_b32_hint_pred, ld_shared_f32_v4_pred, mma_bf16
+from .ptx import ld_global_nc_b32_hint_pred, ld_shared_f32_v4_pred, mma_bf16
 
 EIG_THREADS = 512
 NIT_BIS = 6

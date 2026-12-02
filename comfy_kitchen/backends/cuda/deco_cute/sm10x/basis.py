@@ -9,8 +9,8 @@ import cutlass.utils as utils
 from cutlass import Float32, Int32, Int64, Uint32
 
 from cutlass.experimental.primitives import Tcgen05Fence, tcgen05_fence
-from ...common.expmath import RN, f2u, hash01, project_basis, rcp_or_zero, stage_hadamard, u2f, warp_sum
-from ...common.mem import (
+from ..common.expmath import RN, f2u, hash01, project_basis, rcp_or_zero, stage_hadamard, u2f, warp_sum
+from ..common.mem import (
     cp_async16,
     gptr,
     load_invariant,
@@ -20,8 +20,8 @@ from ...common.mem import (
     store_vector,
 )
 from types import SimpleNamespace as State
-from ..ptx import idesc_bf16, smem_desc_mn_sw128
-from ..ptx import ld_tmem_f32_x32_wait, tc_commit, tc_mma
+from .ptx import idesc_bf16, smem_desc_mn_sw128
+from .ptx import ld_tmem_f32_x32_wait, tc_commit, tc_mma
 
 EIG_THREADS = 288  # eigensolver CTA: eight row warps and the pivot warp
 # Per-call words of gmax (module docstring): count; first Q' and K' maximum, V maximum

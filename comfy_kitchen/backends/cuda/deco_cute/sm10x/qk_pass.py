@@ -9,15 +9,15 @@ import cutlass.utils as utils
 from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint16, Uint32
 from cutlass.cute.nvgpu import cpasync
 
-from ... import target
+from .. import target
 from cutlass.experimental.primitives import Tcgen05Fence, tcgen05_fence
-from ...common.expmath import f2u, rcp_or_zero, nvfp4_block_scale, warp_max
-from ...common.mem import gptr, load_invariant, sptr, store_vector
+from ..common.expmath import f2u, rcp_or_zero, nvfp4_block_scale, warp_max
+from ..common.mem import gptr, load_invariant, sptr, store_vector
 from comfy_kitchen.backends.cuda.cute.ptx import f32x8_to_e2m1x8
 from types import SimpleNamespace as State
-from ...constants import QPRE
-from ..ptx import e2m1x8_to_f32x8, idesc_bf16, idesc_tf32, mbar_wait_bounded, smem_desc_sw128
-from ..ptx import (
+from ..constants import QPRE
+from .ptx import e2m1x8_to_f32x8, idesc_bf16, idesc_tf32, mbar_wait_bounded, smem_desc_sw128
+from .ptx import (
     ld_tmem_16x32bx2_f32_x32_absmax_wait,
     ld_tmem_f32_x32_wait,
     st_tmem_16x32bx2_f32_x32_wait,

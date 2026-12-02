@@ -15,8 +15,8 @@ import cutlass.cute as cute
 from cutlass.cute.typing import Int32
 
 from cutlass.experimental.primitives import nanosleep
-from ...common.mem import sptr, store_vector
-from ...constants import HEAD_DIM
+from ..common.mem import sptr, store_vector
+from ..constants import HEAD_DIM
 from .mma import MEANS_TILER
 
 

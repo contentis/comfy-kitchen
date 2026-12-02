@@ -1,7 +1,7 @@
 import torch
 
 from .constants import DEFAULT_RANK, HEAD_DIM, QK_ROW_BYTES, QK_SCALE_ATOMS, key_tiles
-from .sm120.geometry import RECORD_BYTES, STAGE, launch_plan
+from .sm12x.geometry import RECORD_BYTES, STAGE, launch_plan
 
 
 def workspace(batch, sequence, heads, plan=None):

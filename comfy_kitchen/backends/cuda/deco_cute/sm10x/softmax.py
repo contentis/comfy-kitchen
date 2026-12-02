@@ -12,7 +12,7 @@ from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.typing import Float32, Int32, Uint32
 
 from cutlass.experimental.primitives import Tcgen05Fence, tcgen05_fence
-from ...common.expmath import (
+from ..common.expmath import (
     bf16x2,
     ex2_sub_f16x2,
     f16x2x2_to_e4m3x4,
@@ -20,9 +20,9 @@ from ...common.expmath import (
     subnormal_scale,
     tree_sum,
 )
-from ...common.mem import sptr, store_vector
-from ...constants import E4M3_MAX, RESCALE_THRESHOLD, SUBNORMAL_ULPS
-from ..ptx import ld_tmem_f32, st_tmem_f32
+from ..common.mem import sptr, store_vector
+from ..constants import E4M3_MAX, RESCALE_THRESHOLD, SUBNORMAL_ULPS
+from .ptx import ld_tmem_f32, st_tmem_f32
 
 # P pre-scale: s_P = 2^floor(log2(largest finite E4M3) - T)
 P_PRESCALE_LOG2 = int(math.log2(E4M3_MAX) - RESCALE_THRESHOLD)

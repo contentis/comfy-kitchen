@@ -9,8 +9,8 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute.typing import Float32, Int32
 
-from ...common.expmath import RN, bf16x2, scale_bf16x2, u2f
-from ..ptx import (
+from ..common.expmath import RN, bf16x2, scale_bf16x2, u2f
+from .ptx import (
     anchor_update,
     block_scales2,
     land32_sum,

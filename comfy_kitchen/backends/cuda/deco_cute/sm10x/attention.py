@@ -19,13 +19,13 @@ from cutlass.cute.typing import Float32, Int32, Int64
 from cutlass.cutlass_dsl import min as dsl_min
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
-from ... import target
+from .. import target
 from cutlass.experimental.primitives import Tcgen05Fence, tcgen05_fence
-from ...common.mem import load_invariant
+from ..common.mem import load_invariant
 from types import SimpleNamespace as State
-from ...constants import HEAD_DIM
-from .. import qk
-from ..ptx import ld_global_nc_f32
+from ..constants import HEAD_DIM
+from . import qk
+from .ptx import ld_global_nc_f32
 from .epilogue import EpilogueRole
 from .load import LoadRole
 from .mma import MEANS_A_BYTES, MEANS_TILER, MmaRole

@@ -11,11 +11,11 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.utils import SmemAllocator
 
-from ...common.expmath import bf16_f32, e4m3x4, f2u, pow2_ceil_448, qk_scale_product, u2f, warp_max
-from ...common.mem import gptr, load_vector, sptr, store_vector
+from ..common.expmath import bf16_f32, e4m3x4, f2u, pow2_ceil_448, qk_scale_product, u2f, warp_max
+from ..common.mem import gptr, load_vector, sptr, store_vector
 from .qk_pass import TILE_SCALES
 
-from ..geometry import ENCODE_THREADS
+from .geometry import ENCODE_THREADS
 TILE_CHUNKS = TILE_SCALES // 8  # 8-scale chunks of a key tile
 
 

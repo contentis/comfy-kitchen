@@ -8,9 +8,9 @@ import cutlass.cute as cute
 import cutlass.utils as utils
 from cutlass import Float32, Int32, Int64, Uint8, Uint16, Uint32
 
-from ...common.expmath import bf16_f32, e4m3x4, f2u, pow2_ceil_448, qk_scale_product, u2f
-from ...common.mem import gptr, load_invariant, sptr, store_vector
-from ...constants import E4M3_MAX, qk_scale_atoms
+from ..common.expmath import bf16_f32, e4m3x4, f2u, pow2_ceil_448, qk_scale_product, u2f
+from ..common.mem import gptr, load_invariant, sptr, store_vector
+from ..constants import E4M3_MAX, qk_scale_atoms
 from .basis import GMAX_Q, GMAX_V
 
 ENC_G = 4  # Q/K scale tiles per staging round
