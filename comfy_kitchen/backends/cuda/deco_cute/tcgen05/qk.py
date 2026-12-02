@@ -62,6 +62,7 @@ class QkK96:
     """
 
     sf_dtype = cutlass.Float8E4M3FN
+    multicast_k_scales = True
     k_smem_dtype = cutlass.Uint8
     sf_vec_size = 16
     tmem_qsf_offset = 192
@@ -146,6 +147,24 @@ class QkK96:
             (q_sf_smem_layout_staged, k_sf_smem_layout_staged),
         )
 
+    def _operand_atoms(self, op, operand, scales, stage, sf_stage, rows, shape, multicast):
+        layout = cute.select(stage, mode=[0, 1, 2])
+        packed = cute.recast_tensor(operand, cutlass.Uint8)
+        packed = cute.make_tensor(packed.iterator, cute.make_layout(shape, stride=packed.stride))
+        atom, tensor = cute.nvgpu.cpasync.make_tiled_tma_atom(
+            op, packed, self.adapt_sm103_ab_stage_for_tma(layout), (rows, 128),
+            multicast, internal_type=cutlass.Uint8,
+        )
+        sf_layout = cute.slice_(sf_stage, (None, None, None, 0))
+        sf_atom = cute.nvgpu.cpasync.make_tiled_tma_atom(
+            op, scales, self.adapt_sm103_sf_stage_for_tma(sf_layout), (rows, self.channels),
+            multicast, internal_type=cutlass.Uint8,
+        )
+        sf_bytes = cute.size_in_bytes(self.sf_dtype, sf_layout)
+        if cutlass.const_expr(sf_bytes % 512 != 0):
+            raise RuntimeError("scale-factor stages must be a multiple of 512 bytes")
+        return (atom, tensor, sf_atom), cute.size_in_bytes(cutlass.Uint8, layout) + sf_bytes
+
     def tma_atoms(
         self,
         tma_load_op,
@@ -162,71 +181,15 @@ class QkK96:
         b,
     ):
         q, k, q_sf, k_sf = tensors
-        q_sf_smem_layout_staged, k_sf_smem_layout_staged = sf_layouts
-        h_r = 1
-        q_smem_layout = cute.select(q_smem_layout_staged, mode=[0, 1, 2])
-        q_smem_layout_tma = self.adapt_sm103_ab_stage_for_tma(q_smem_layout)
-        q_u8_compact = cute.recast_tensor(q, cutlass.Uint8)
-        q_u8 = cute.make_tensor(
-            q_u8_compact.iterator,
-            cute.make_layout((s, 128, ((h_r, h), b)), stride=q_u8_compact.stride),
+        shape = (s, 128, ((1, h), b))
+        q_atoms, q_bytes = self._operand_atoms(
+            tma_load_op, q, q_sf, q_smem_layout_staged, sf_layouts[0], self.mma_tiler_mnk[0], shape, 1
         )
-        tma_atom_q, tma_tensor_q = cute.nvgpu.cpasync.make_tiled_tma_atom(
-            tma_load_op,
-            q_u8,
-            q_smem_layout_tma,
-            (self.mma_tiler_mnk[0], 128),
-            internal_type=cutlass.Uint8,
+        k_atoms, k_bytes = self._operand_atoms(
+            tma_kv_load_op, k, k_sf, k_smem_layout_staged, sf_layouts[1], self.mma_tiler_mnk[1],
+            shape, cluster_shape_mn[0],
         )
-        q_sf_smem_layout = cute.slice_(q_sf_smem_layout_staged, (None, None, None, 0))
-        q_sf_smem_layout_tma = self.adapt_sm103_sf_stage_for_tma(q_sf_smem_layout)
-        tma_atom_q_sf, tma_tensor_q_sf = cute.nvgpu.cpasync.make_tiled_tma_atom(
-            tma_load_op,
-            q_sf,
-            q_sf_smem_layout_tma,
-            (self.mma_tiler_mnk[0], self.channels),
-            internal_type=cutlass.Uint8,
-        )
-        k_smem_layout = cute.select(k_smem_layout_staged, mode=[0, 1, 2])
-        k_smem_layout_tma = self.adapt_sm103_ab_stage_for_tma(k_smem_layout)
-        k_u8_compact = cute.recast_tensor(k, cutlass.Uint8)
-        k_u8 = cute.make_tensor(
-            k_u8_compact.iterator,
-            cute.make_layout((s, 128, ((h_r, h), b)), stride=k_u8_compact.stride),
-        )
-        tma_atom_k, tma_tensor_k = cute.nvgpu.cpasync.make_tiled_tma_atom(
-            tma_kv_load_op,
-            k_u8,
-            k_smem_layout_tma,
-            (self.mma_tiler_mnk[1], 128),
-            cluster_shape_mn[0],
-            internal_type=cutlass.Uint8,
-        )
-        k_sf_smem_layout = cute.slice_(k_sf_smem_layout_staged, (None, None, None, 0))
-        k_sf_smem_layout_tma = self.adapt_sm103_sf_stage_for_tma(k_sf_smem_layout)
-        tma_atom_k_sf, tma_tensor_k_sf = cute.nvgpu.cpasync.make_tiled_tma_atom(
-            tma_kv_load_op,
-            k_sf,
-            k_sf_smem_layout_tma,
-            (self.mma_tiler_mnk[1], self.channels),
-            cluster_shape_mn[0],
-            internal_type=cutlass.Uint8,
-        )
-        q_copy_size = cute.size_in_bytes(cutlass.Uint8, q_smem_layout)
-        k_copy_size = cute.size_in_bytes(cutlass.Uint8, k_smem_layout)
-        q_sf_copy_size = cute.size_in_bytes(self.sf_dtype, q_sf_smem_layout)
-        k_sf_copy_size = cute.size_in_bytes(self.sf_dtype, k_sf_smem_layout)
-        if cutlass.const_expr(q_sf_copy_size % 512 != 0 or k_sf_copy_size % 512 != 0):
-            raise RuntimeError("scale-factor stages must be a multiple of 512 bytes")
-        atoms = (
-            tma_atom_q,
-            tma_tensor_q,
-            (tma_atom_q_sf, tma_tensor_q_sf),
-            tma_atom_k,
-            tma_tensor_k,
-            (tma_atom_k_sf, tma_tensor_k_sf),
-        )
-        return atoms, q_copy_size + q_sf_copy_size, k_copy_size + k_sf_copy_size
+        return (*q_atoms, *k_atoms), q_bytes, k_bytes
 
     def storage_fields(self, q_smem_layout_staged, sK_cosize, sf_layouts, align):
         q_sf_smem_layout_staged, k_sf_smem_layout_staged = sf_layouts
@@ -252,6 +215,14 @@ class QkK96:
         cute.nvgpu.cpasync.prefetch_descriptor(tma_atom_k)
         cute.nvgpu.cpasync.prefetch_descriptor(k_sf_tma[0])
 
+    def _global_partition_tile(self, tensor, axis, scales, mma):
+        shape = (self.mma_tiler_mnk[axis], self.channels if scales else 128)
+        return cute.group_modes(cute.local_tile(tensor, shape, (None, None, None)), 0, 2)
+
+    def _partition(self, atom, tensor, shared, mma, coord, layout, *, axis, scales):
+        tile = self._global_partition_tile(tensor, axis, scales, mma)
+        return cute.nvgpu.cpasync.tma_partition(atom, coord, layout, cute.group_modes(shared, 0, 3), tile)
+
     def load_partitions(
         self,
         tma_atom_q,
@@ -271,30 +242,12 @@ class QkK96:
         tma_atom_q_sf, mQSF_qdl = q_sf_tma
         tma_atom_k_sf, mKSF_kdl = k_sf_tma
         sQSF, sKSF = sf_smem
-        gQ_qdl = cute.local_tile(
-            mQ_qdl,
-            (self.mma_tiler_mnk[0], 128),
-            (None, None, None),
-        )
-        tQsQ, tQgQ_qdl = cute.nvgpu.cpasync.tma_partition(
-            tma_atom_q,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(sQ, 0, 3),
-            cute.group_modes(gQ_qdl, 0, 2),
+        tQsQ, tQgQ_qdl = self._partition(
+            tma_atom_q, mQ_qdl, sQ, qk_thr_mma, 0, cute.make_layout(1), axis=0, scales=False
         )
         tQgQ = tQgQ_qdl[None, None, 0, hb_coord]
-        gQSF_qdl = cute.local_tile(
-            mQSF_qdl,
-            (self.mma_tiler_mnk[0], self.channels),
-            (None, None, None),
-        )
-        tQsQSF, tQgQSF_qdl = cute.nvgpu.cpasync.tma_partition(
-            tma_atom_q_sf,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(sQSF, 0, 3),
-            cute.group_modes(gQSF_qdl, 0, 2),
+        tQsQSF, tQgQSF_qdl = self._partition(
+            tma_atom_q_sf, mQSF_qdl, sQSF, qk_thr_mma, 0, cute.make_layout(1), axis=0, scales=True
         )
         tQsQSF = cute.filter_zeros(tQsQSF)
         tQgQSF_qdl = cute.filter_zeros(tQgQSF_qdl)
@@ -303,30 +256,13 @@ class QkK96:
             stride=((1, mQ_qdl.shape[2][0][0]), cute.size(mQ_qdl.shape[2][0])),
         )(hb_coord)
         tQgQSF = tQgQSF_qdl[None, None, 0, sf_l_q]
-        gK_kdl = cute.local_tile(
-            mK_kdl,
-            (self.mma_tiler_mnk[1], 128),
-            (None, None, None),
-        )
-        tKsK, tKgK_kdl = cute.nvgpu.cpasync.tma_partition(
-            tma_atom_k,
-            kv_cta_coord,
-            kv_cta_layout,
-            cute.group_modes(sK, 0, 3),
-            cute.group_modes(gK_kdl, 0, 2),
+        tKsK, tKgK_kdl = self._partition(
+            tma_atom_k, mK_kdl, sK, qk_thr_mma, kv_cta_coord, kv_cta_layout, axis=1, scales=False
         )
         tKgK = tKgK_kdl[None, None, 0, hb_coord]
-        gKSF_kdl = cute.local_tile(
-            mKSF_kdl,
-            (self.mma_tiler_mnk[1], self.channels),
-            (None, None, None),
-        )
-        tKsKSF, tKgKSF_kdl = cute.nvgpu.cpasync.tma_partition(
-            tma_atom_k_sf,
-            kv_cta_coord,
-            kv_cta_layout,
-            cute.group_modes(sKSF, 0, 3),
-            cute.group_modes(gKSF_kdl, 0, 2),
+        sf_coord, sf_layout = (kv_cta_coord, kv_cta_layout) if self.multicast_k_scales else (0, cute.make_layout(1))
+        tKsKSF, tKgKSF_kdl = self._partition(
+            tma_atom_k_sf, mKSF_kdl, sKSF, qk_thr_mma, sf_coord, sf_layout, axis=1, scales=True
         )
         tKsKSF = cute.filter_zeros(tKsKSF)
         tKgKSF_kdl = cute.filter_zeros(tKgKSF_kdl)
@@ -486,6 +422,7 @@ class QkK64(QkK96):
     * Scale factors: the standard (32, 4) atoms, the bytes the sm_103a path reinterprets; TMEM slots as on sm_103a.
     """
 
+    multicast_k_scales = False
     k_smem_dtype = cutlass.Float4E2M1FN
 
     def __init__(self, mma_tiler, rank):
@@ -623,82 +560,11 @@ class QkK64(QkK96):
             (storage.sQSF.get_tensor(sf_layouts[0]), storage.sKSF.get_tensor(sf_layouts[1])),
         )
 
-    def load_partitions(
-        self,
-        tma_atom_q,
-        mQ_qdl,
-        q_sf_tma,
-        tma_atom_k,
-        mK_kdl,
-        k_sf_tma,
-        sQ,
-        sK,
-        sf_smem,
-        qk_thr_mma,
-        hb_coord,
-        kv_cta_coord,
-        kv_cta_layout,
-    ):
-        tma_atom_q_sf, mQSF_qdl = q_sf_tma
-        tma_atom_k_sf, mKSF_kdl = k_sf_tma
-        sQSF, sKSF = sf_smem
-        tma_partition = cute.nvgpu.cpasync.tma_partition
-        ab_tile_q = cute.select(self.pad_tiler, mode=[0, 2])
-        sf_tile_q = cute.select(self.mma_tiler_mnk, mode=[0, 2])
-        ab_tile_k = cute.select(self.pad_tiler, mode=[1, 2])
-        sf_tile_k = cute.select(self.mma_tiler_mnk, mode=[1, 2])
-        gQ = qk_thr_mma.partition_A(cute.local_tile(mQ_qdl, ab_tile_q, (None, None, None)))
-        tQsQ, tQgQ_qdl = tma_partition(
-            tma_atom_q,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(sQ, 0, 3),
-            cute.group_modes(gQ, 0, 3),
-        )
-        tQgQ = tQgQ_qdl[None, None, 0, hb_coord]
-        gQSF = qk_thr_mma.partition_A(cute.local_tile(mQSF_qdl, sf_tile_q, (None, None, None)))
-        tQsQSF, tQgQSF_qdl = tma_partition(
-            tma_atom_q_sf,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(sQSF, 0, 3),
-            cute.group_modes(gQSF, 0, 3),
-        )
-        tQsQSF = cute.filter_zeros(tQsQSF)
-        tQgQSF_qdl = cute.filter_zeros(tQgQSF_qdl)
-        sf_l_q = cute.make_layout(
-            mQ_qdl.shape[2],
-            stride=((1, mQ_qdl.shape[2][0][0]), cute.size(mQ_qdl.shape[2][0])),
-        )(hb_coord)
-        tQgQSF = tQgQSF_qdl[None, None, 0, sf_l_q]
-        gK = qk_thr_mma.partition_B(cute.local_tile(mK_kdl, ab_tile_k, (None, None, None)))
-        tKsK, tKgK_kdl = tma_partition(
-            tma_atom_k,
-            kv_cta_coord,
-            kv_cta_layout,
-            cute.group_modes(sK, 0, 3),
-            cute.group_modes(gK, 0, 3),
-        )
-        tKgK = tKgK_kdl[None, None, 0, hb_coord]
-        gKSF = qk_thr_mma.partition_B(cute.local_tile(mKSF_kdl, sf_tile_k, (None, None, None)))
-        tKsKSF, tKgKSF_kdl = tma_partition(
-            tma_atom_k_sf,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(sKSF, 0, 3),
-            cute.group_modes(gKSF, 0, 3),
-        )
-        tKsKSF = cute.filter_zeros(tKsKSF)
-        tKgKSF_kdl = cute.filter_zeros(tKgKSF_kdl)
-        sf_l_k = cute.make_layout(
-            mK_kdl.shape[2],
-            stride=((0, 1), mK_kdl.shape[2][0][1]),
-        )(hb_coord)
-        tKgKSF = tKgKSF_kdl[None, None, 0, sf_l_k]
-        return (
-            (tma_atom_q, tQsQ, tQgQ, tQgQ_qdl, tma_atom_q_sf, tQsQSF, tQgQSF, tQgQSF_qdl, mQ_qdl),
-            (tma_atom_k, tKsK, tKgK, tma_atom_k_sf, tKsKSF, tKgKSF),
-        )
+    def _global_partition_tile(self, tensor, axis, scales, mma):
+        tiler = self.mma_tiler_mnk if scales else self.pad_tiler
+        tile = cute.local_tile(tensor, cute.select(tiler, mode=[axis, 2]), (None, None, None))
+        operand = mma.partition_A(tile) if axis == 0 else mma.partition_B(tile)
+        return cute.group_modes(operand, 0, 3)
 
     def copy_k(self, partitions, kv_coord, k_handle, kv_mcast_mask):
         tma_atom_k, tKsK, tKgK, tma_atom_k_sf, tKsKSF, tKgKSF = partitions[1]

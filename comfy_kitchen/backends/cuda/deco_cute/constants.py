@@ -2,18 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Modified by Comfy Kitchen.
 
-# The alignment the launches assume of their pointers: of the address of a workspace and of every buffer offset in it
-ALIGN = 256
-# The default draw of the rows of the compensation basis takes one token in SAMPLE_FRAC, and at least twice the rank
-SAMPLE_FRAC = 256
-
 HEAD_DIM = 128  # channels of q, k, v and o per head
 KEY_TILE = 128  # keys of a KV tile of the attention, and of a block of the preparation passes
 INV_SQRT_HEAD_DIM = HEAD_DIM**-0.5
-# The ranks of the compensation basis a kernel may be built for; a family's ranks() names those a target offers. Q'
-# and K' carry 2 x rank compensation channels after the rotated head channels
-RANKS = (32, 64)
-# The rank every target has, and the default of the rank arguments
 DEFAULT_RANK = 32
 QK_ROW_BYTES = 128  # a packed token row of Q' / K': room for 256 E2M1 codes, the first qk_channels(rank) of them used
 
