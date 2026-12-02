@@ -1,5 +1,3 @@
-"""Build-time adapter for the in-tree CuTe DSL DeCo kernels."""
-
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute

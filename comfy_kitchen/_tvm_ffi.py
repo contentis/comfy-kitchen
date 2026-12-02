@@ -1,5 +1,3 @@
-"""Private CUDA module loader. One host library can export multiple SM-specific entry points."""
-
 import os
 import sys
 import sysconfig
