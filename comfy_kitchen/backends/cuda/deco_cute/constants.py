@@ -2,8 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Modified by Comfy Kitchen.
 
-# The releases of nvidia-cutlass-dsl the kernels are validated with
-VALIDATED_DSL_VERSIONS = ("4.8.0", "4.8.1")
 # The alignment the launches assume of their pointers: of the address of a workspace and of every buffer offset in it
 ALIGN = 256
 # The default draw of the rows of the compensation basis takes one token in SAMPLE_FRAC, and at least twice the rank

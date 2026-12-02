@@ -3,16 +3,136 @@
 # Modified by Comfy Kitchen.
 
 import math
+import struct
 
-from cutlass.cute.typing import Float32, Int32
+from cutlass.cute.typing import Float32, Int32, Uint32
 from cutlass.cutlass_dsl import dsl_user_op
 
 from comfy_kitchen.backends.cuda.cute.ptx import asm, f32, i32, i64, tied, u32
-from ...constants import E4M3_MAX, RESCALE_THRESHOLD
-from .shared import f32_literal
+
+from ..constants import E4M3_MAX, RESCALE_THRESHOLD
 
 
-# -------------------------------------------------------------------------------- Barriers and waits
+@dsl_user_op
+def mma_bf16(c, a, b, *, loc=None, ip=None):
+    return asm(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {$0, $1, $2, $3}, {$4, $5, $6, $7}, "
+        "{$8, $9}, {$10, $11, $12, $13};",
+        [u32(x) for x in a] + [u32(x) for x in b] + [f32(x) for x in c],
+        [Float32] * 4,
+        side_effects=False,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def mma_nvf4(c, a, b, sfa, sfb, tidb: int, *, loc=None, ip=None):
+    return asm(
+        "mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3 "
+        "{$0, $1, $2, $3}, {$8, $9, $10, $11}, {$12, $13}, {$4, $5, $6, $7}, $14, {0, 0}, $15, {0, %d};"
+        % tidb,
+        [f32(x) for x in c] + [i32(x) for x in a] + [i32(x) for x in b] + [i32(sfa), i32(sfb)],
+        [Float32] * 4,
+        side_effects=False,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def f32x4_to_e2m1x4(a, b, c, d, *, loc=None, ip=None):
+    return asm(
+        "{ .reg .b8 x0, x1; .reg .b32 w0, w1;\n cvt.rn.satfinite.e2m1x2.f32 x0, $2, $1;\n"
+        " cvt.rn.satfinite.e2m1x2.f32 x1, $4, $3;\n cvt.u32.u8 w0, x0;\n cvt.u32.u8 w1, x1;\n"
+        " shl.b32 w1, w1, 8;\n or.b32 $0, w0, w1; }",
+        [f32(a), f32(b), f32(c), f32(d)],
+        Uint32,
+        side_effects=False,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def e2m1x2_to_f32x2(byte, *, loc=None, ip=None):
+    return asm(
+        "{ .reg .b8 x; .reg .b32 h; .reg .f16 l, u; .reg .b16 s;\n cvt.u16.u32 s, $2;\n"
+        " cvt.u8.u16 x, s;\n cvt.rn.f16x2.e2m1x2 h, x;\n mov.b32 {l, u}, h;\n"
+        " cvt.f32.f16 $0, l;\n cvt.f32.f16 $1, u; }",
+        [u32(byte)],
+        [Float32] * 2,
+        side_effects=False,
+        loc=loc,
+        ip=ip,
+    )
+
+
+def f32_literal(x):
+    return "0f%08X" % struct.unpack("<I", struct.pack("<f", x))[0]
+
+
+@dsl_user_op
+def ld_shared_f32_v4_pred(addr, pred, *, loc=None, ip=None):
+    return asm(
+        "{ .reg .pred q; setp.ne.s32 q, $5, 0;\n mov.f32 $0, 0f00000000;\n mov.f32 $1, 0f00000000;\n"
+        " mov.f32 $2, 0f00000000;\n mov.f32 $3, 0f00000000;\n @q ld.shared.v4.f32 {$0, $1, $2, $3}, [$4]; }",
+        [i32(addr), i32(pred)],
+        [Float32] * 4,
+        side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
+def ldsm(form, addr, x, off, loc, ip):
+    text = f"ldmatrix.sync.aligned.{form} {{$0, $1, $2, $3}}, [$4];"
+    if x is not None:
+        text = (
+            f"{{\n.reg .b32 a;\nxor.b32 a, $4, {x};\n"
+            f"ldmatrix.sync.aligned.{form} {{$0, $1, $2, $3}}, [a+{off}];\n}}"
+        )
+    return asm(text, [i32(addr)], [Int32] * 4, side_effects=True, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def ldsm_b16_x4(addr, *, loc=None, ip=None):
+    return ldsm("m8n8.x4.shared.b16", addr, None, 0, loc, ip)
+
+
+@dsl_user_op
+def ldsm_b16_x4_trans(addr, x=None, off=0, *, loc=None, ip=None):
+    return ldsm("m8n8.x4.trans.shared.b16", addr, x, off, loc, ip)
+
+
+@dsl_user_op
+def ld_global_nc_b32_hint_pred(addr, pred, policy, n: int, *, loc=None, ip=None):
+    words = ", ".join(f"${i}" for i in range(n))
+    return asm(
+        f"{{ .reg .pred q; .reg .b64 pol; setp.ne.s32 q, ${n + 1}, 0;\n"
+        f" createpolicy.fractional.L2::{policy}.b64 pol, 1.0;\n"
+        + "".join(f" mov.b32 ${i}, 0;\n" for i in range(n))
+        + f" @q ld.global.nc.L1::no_allocate.L2::cache_hint.v{n}.b32 {{{words}}}, [${n}], pol; }}",
+        [i64(addr), i32(pred)],
+        [Uint32] * n,
+        side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def st_global_b32_v2_hint(addr, x, y, policy, *, loc=None, ip=None):
+    asm(
+        f"{{ .reg .b64 pol; createpolicy.fractional.L2::{policy}.b64 pol, 1.0;\n"
+        " st.global.L2::cache_hint.v2.b32 [$0], {$1, $2}, pol; }",
+        [i64(addr), u32(x), u32(y)],
+        side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
 @dsl_user_op
 def barrier_turn(bid, pred, op: str, *, loc=None, ip=None):
     """i32 barrier id bid, i32 pred: bar.<op> bid, 64 when pred != 0 (pred warp-uniform; the 64 threads are the two
@@ -26,11 +146,8 @@ def barrier_turn(bid, pred, op: str, *, loc=None, ip=None):
     )
 
 
-# -------------------------------------------------------------------------------- Conversions and packed arithmetic
 @dsl_user_op
 def e4m3_to_f32(byte, *, loc=None, ip=None):
-    """u32 byte -> f32 value of the E4M3 code in its low byte (cvt.rn.f16x2.e4m3x2 of the low 16 bits, cvt.f32.f16 of
-    the low half); no side effects."""
     return asm(
         "{ .reg .b16 s; .reg .b32 h; .reg .f16 l, u;\n cvt.u16.u32 s, $1;\n"
         " cvt.rn.f16x2.e4m3x2 h, s;\n mov.b32 {l, u}, h;\n cvt.f32.f16 $0, l; }",
@@ -162,9 +279,6 @@ def anchor_update(need, bm, a0, a1, th0, th1, ls0, ls1, safe, c, *, loc=None, ip
 
 @dsl_user_op
 def rescale64_loop(o, f0, f1, need, *, loc=None, ip=None):
-    """64 f32 o (the O words of the 16 channel tiles; tied to the results), f32 f0, f1, i32 need -> 64 f32: when need !=
-    0, o[i] times f0 for i % 4 < 2 and times f1 otherwise (mul.f32); o unchanged when need is 0. Written as a loop that
-    runs at most once behind warp-uniform branches: with need 0 the 64 multiplies are skipped."""
     # $0 .. $63: the O words; then, behind the 64 tied operands, f0, f1 and need
     f0i, f1i, needi = 128, 129, 130
     body = [
@@ -380,11 +494,8 @@ def land32_sum(scores, offsets, m, sch, par, *, loc=None, ip=None):
     return r[:4], r[4:]
 
 
-# -------------------------------------------------------------------------------- Memory access
 @dsl_user_op
 def ld_global_nc_b32_pred(addr, pred, *, loc=None, ip=None):
-    """i64 global address, i32 pred -> i32 word by ld.global.nc.b32 when pred != 0 (the load is predicated), 0
-    otherwise."""
     return asm(
         "{\n.reg .pred p;\nsetp.ne.s32 p, $2, 0;\nmov.b32 $0, 0;\n@p ld.global.nc.b32 $0, [$1];\n}",
         [i64(addr), i32(pred)],
@@ -397,8 +508,6 @@ def ld_global_nc_b32_pred(addr, pred, *, loc=None, ip=None):
 
 @dsl_user_op
 def atom_add_shared_u32_elect(addr, *, loc=None, ip=None):
-    """i32 shared address -> i32: the lane elect.sync picks adds 1 by atom.relaxed.cta.shared::cta.add.u32 and returns
-    the old count, the other lanes return 0: one increment of the shared counter per warp."""
     return asm(
         "{ .reg .pred leader; .reg .b32 old; elect.sync _|leader, 0xffffffff; "
         "mov.u32 old, 0; @leader atom.relaxed.cta.shared::cta.add.u32 old, [$1], 1; "

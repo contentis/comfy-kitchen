@@ -1,24 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""MMA warp of the attention kernel: the QKs of both Q tiles (../qk.py), their PVs and the means MMAs of V smoothing.
-
-Loop over the KV tiles i of a work tile (mma_warp): QK0(i), PV0(i - 1), QK1(i), PV1(i - 1).
-    * Both QKs write the one physical S tile, so each waits for the other softmax warpgroup's S-empty credit, and
-      the PV of the previous tile overlaps that hand-off. K(i) and V(i - 1) come from one ring slot.
-PV_j: [O_j | sums] += P_j [V | ones].
-    * P_j is E4M3 in TMEM (K-major), V a ring stage of MN-major E4M3 in shared memory, issued as four K = 32
-      kind::f8f6f4 MMAs per 128-key tile (two K = 64 where the target has them) with N = 144.
-    * The N columns 128..143 of the B operand are a constant block of ones, so the columns of O_j after V take sums
-      of P over the tile's keys.
-    * The eight chunks of a row of that block hold eight variants, each 1.0 in one of the columns 128..135 and zero
-      elsewhere; the PV of KV tile t starts its ones 16 (t % 8) bytes into the block, so the row sum of P over tile
-      t lands in column 128 + t % 8.
-Means MMA: O_j += (the batch's eight tile sums of P, BF16) x (the eight v_mean rows of the batch).
-    * V is stored minus its BF16 means of every 128 keys; the MMA follows each batch of eight KV tiles.
-    * Both operands are in shared memory: A is one K = 16 row of sums per query row and softmax warpgroup (the
-      softmax warps write it), B a ring of two stages of v_mean rows (the load warp fills it).
-"""
+"""MMA warp of the attention kernel: the QKs of both Q tiles (../qk.py), their PVs and the means MMAs of V smoothing."""
 
 import cutlass
 import cutlass.cute as cute
@@ -40,16 +23,10 @@ MEANS_IDESC = idesc_bf16(MEANS_TILER[0], MEANS_TILER[1]) | (1 << 16)
 MEANS_A_BYTES = MEANS_TILER[0] * MEANS_TILER[2] * 2
 
 
-# -------------------------------------------------------------------------------- The MMA warp
 class MmaRole:
     """The MMA warp's methods of PingPongAttention (kernel.py), which holds the attributes they read."""
 
     def pv_idesc(self):
-        """Return the kind::f8f6f4 instruction descriptor of the PV.
-
-        F32 accumulator (bits 4-5 = 1), E4M3 A = P (bits 7-9 = 0), E4M3 B (bits 10-12 = 0), K-major A (P in TMEM),
-        MN-major B (bit 16), N = 144 (>> 3 at bit 17), M = 128 (>> 4 at bit 24), K = 64 (bit 29) where pv_k is 64.
-        """
         return Int32(
             (1 << 4)
             | (1 << 16)
@@ -60,11 +37,6 @@ class MmaRole:
 
     @staticmethod
     def v_desc(v_addr, ones_addr):
-        """Return the descriptor of K phase 0 of a V stage: MN-major 128B-swizzled E4M3.
-
-        SBO 1 KB, one K phase = v_phase_bytes bytes. The second 128-column N atom (columns 128..143 = ones) sits LBO
-        bytes after the first, so LBO points at the ones block.
-        """
         a0 = Int32(v_addr)
         lbo = Int32(ones_addr) - a0
         return (Int64(smem_desc_hi(1024, 2)) << 32) | Int64(
@@ -72,7 +44,6 @@ class MmaRole:
         )
 
     def vs_ones_offset(self, tile):
-        """Bytes into the ones block where the PV of KV tile `tile` (global index) starts: variant tile % 8."""
         return (tile & (self.vs_tiles - 1)) << 4
 
     @cute.jit
@@ -144,7 +115,7 @@ class MmaRole:
         smem_args ends with the first field (the base of the means MMA's offsets) and the P-tail barriers.
         """
         tmem_base, o0_addr, o1_addr, p0_addr, p1_addr, idesc_pv = tmem_args
-        v_addr0, sq_addr, kv_empty_addr, ones_addr, smem_base, p_tail_ptr = smem_args
+        v_addr0, kv_empty_addr, ones_addr, smem_base, p_tail_ptr = smem_args
         (
             mma_s0_producer,
             mma_s1_producer,
@@ -172,9 +143,6 @@ class MmaRole:
         s1_out_handle = mma_s1_producer.acquire_and_advance()
         while work_tile.is_valid_tile:
             q0_handle = load_q_consumer.wait_and_advance()
-            if cutlass.const_expr(self.qk.q_tmem):
-                # the previous work tile's QKs are complete (its last S1 credit was taken after its PV tail)
-                self.qk.q_to_tmem(tmem_base, 0, sq_addr, q0_handle.index)
             tSrQ0 = self.qk.q_operand(qk_mma, q0_handle.index)
             k_handle = load_kv_consumer.wait_and_advance()
             tSrK0 = self.qk.k_operand(qk_mma, k_handle.index)
@@ -184,8 +152,6 @@ class MmaRole:
             self.qk.stage_scales(qk_mma, q0_stage, k_stage)
             self.qk.issue_qk(qk_mma, 0, tStS, self.qk.descs(tSrQ0, tSrK0), s0_out_handle)
             q1_handle = load_q_consumer.wait_and_advance()
-            if cutlass.const_expr(self.qk.q_tmem):
-                self.qk.q_to_tmem(tmem_base, 1, sq_addr, q1_handle.index)
             tSrQ1 = self.qk.q_operand(qk_mma, q1_handle.index)
             q1_stage = q1_handle.index
             # QK1 shares the physical S tile. This next-empty credit proves every WG0 T2R load completed before QK1
@@ -212,7 +178,7 @@ class MmaRole:
                 k_stage = k_handle.index
                 # The QK0 descriptors and the scale-factor copies are independent of the shared score tile. Issue the
                 # async S2T copies before blocking on WG1's S-empty credit so that they run while this warp waits.
-                if cutlass.const_expr(not self.split and not self.qk.q_tmem):
+                if cutlass.const_expr(not self.split):
                     # the Q descriptor of a QK is built from an opaque stage index at the point where the QK is
                     # issued (not in the split launch; with Q' in TMEM there is no Q descriptor)
                     qk0_descs = self.qk.descs(
@@ -244,7 +210,7 @@ class MmaRole:
                 )
                 # PV0 overlaps WG0's score drain; its next-empty credit is consumed immediately before QK1 reuses the
                 # shared tile. P1(i-1) (needed right after QK1) and the next K/V slot are probed back to back with it.
-                if cutlass.const_expr(not self.split and not self.qk.q_tmem):
+                if cutlass.const_expr(not self.split):
                     qk1_descs = self.qk.descs(
                         self.qk.q_operand(qk_mma, opaque_i32(q1_handle.index)), tSrKi
                     )

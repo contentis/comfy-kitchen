@@ -27,10 +27,10 @@ def _gemm_view(t: cute.Tensor) -> cute.Tensor:
 
 
 def make_host(sms):
-    attention = PingPongAttention(sms, 32, cluster_m=1, split=False, pdl=False)
+    attention = PingPongAttention(sms, 32, cluster_m=1, split=False)
 
-    paired = PingPongAttention(sms, 32, cluster_m=2, split=False, pdl=False)
-    split = PingPongAttention(sms, 32, cluster_m=1, split=True, pdl=False)
+    paired = PingPongAttention(sms, 32, cluster_m=2, split=False)
+    split = PingPongAttention(sms, 32, cluster_m=1, split=True)
 
     @cute.jit
     def deco(
@@ -82,12 +82,10 @@ def make_host(sms):
             pitch,
             count,
             cute.ceil_div(count, 256),
-            Int64(0),
             32,
-            None,
         )
-        scan = v_scan_kernel(v, mean, maxima, s, h, pitch, tiles, units, Int64(0), False)
-        ve = v_encode_kernel(v, v8, mean, maxima, s, h, pitch, tiles, units, Int64(0), False)
+        scan = v_scan_kernel(v, mean, maxima, s, h, pitch, tiles, units)
+        ve = v_encode_kernel(v, v8, mean, maxima, s, h, pitch, tiles, units)
         eig.launch(grid=(bh, 1, 1), block=(EIG_THREADS, 1, 1), use_pdl=True, stream=stream)
         scan.launch(
             grid=(v_grid, 1, 1),

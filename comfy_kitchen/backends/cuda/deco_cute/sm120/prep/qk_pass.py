@@ -1,20 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Q'/K' pass of the sm_120 preparation: rotation, NVFP4 body and compensation channels, per 16-token warp tile.
-
-* Per tile: the Hadamard rotation, NVFP4 of the 8 body blocks, the projections of q1 (the dequantized body) and dq
-  (its quantization residual) on the basis U (their A fragments come from the accumulators of the rotation), NVFP4
-  of the 4 compensation blocks.
-* Outputs: codes through a per-warp smem stage, provisional (unencoded) block scales as BF16 in the final atom
-  layout, per-CTA group maxima (the encode launch turns them into the group scales and the UE4M3 bytes).
-* A fragments come straight from 8-byte global loads: k-step a (16 channels 16a..16a+15) maps logical k = 2t + e to
-  channel 16a + 4t + e and k = 2t + 8 + e to channel 16a + 4t + 2 + e, for both the general rotation (B fragments of
-  Hd from smem) and the fast path.
-* Fast path (Hd verified on device to be diag(s) x Sylvester H128 = H8 (x) H16): one MMA per 16-channel block against
-  diag(s_a) H16 (= Hd[16a.., 0..15]), then an 8-point FWHT across the blocks in registers (every thread holds the
-  same in-block positions of all eight blocks).
-"""
+"""Q'/K' pass of the sm_120 preparation: rotation, NVFP4 body and compensation channels, per 16-token warp tile."""
 
 import cutlass
 import cutlass.cute as cute
@@ -22,9 +9,9 @@ from cutlass import Float32, Int32, Int64, Uint8, Uint16, Uint32
 from cutlass.utils import SmemAllocator
 
 from ...common.expmath import bf16x2, f2u, nvfp4_block_scale, warp_max
-from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector, valid_len
+from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector
 from ...constants import QK_CHANNELS, QK_SCALE_ATOMS, QPRE
-from ..ptx.shared import (
+from ..ptx import (
     e2m1x2_to_f32x2,
     f32x4_to_e2m1x4,
     ld_global_nc_b32_hint_pred,
@@ -50,8 +37,6 @@ SQ_TOTAL = SQ_RED + 512
 
 @cute.jit
 def _quant_block(x0: Float32, x1: Float32, x2: Float32, x3: Float32):
-    """One 16-channel NVFP4 block spread over a quad (4 values per thread).
-    Returns (code word: low byte = (x1,x0), high byte = (x3,x2); scale; dequantized x0..x3)."""
     a0, a1, a2, a3 = (cute.math.abs(x) for x in (x0, x1, x2, x3))
     am = cute.arch.fmax(cute.arch.fmax(a0, a1), cute.arch.fmax(a2, a3))
     am = cute.arch.fmax(Float32(0.0), am)
@@ -77,7 +62,6 @@ def _emit(
     sc0: Float32,
     sc1: Float32,
 ):
-    """codes of rows g / g+8 for block blk (bytes 8 blk + t, 8 blk + 4 + t), scales by thread blk % 4."""
     cute.arch.store(sptr(Uint8, stg + g * 144 + 8 * blk + t), cw0.to(Uint8))
     cute.arch.store(sptr(Uint8, stg + g * 144 + 8 * blk + 4 + t), (cw0 >> Uint32(8)).to(Uint8))
     cute.arch.store(sptr(Uint8, stg + (g + 8) * 144 + 8 * blk + t), cw1.to(Uint8))
@@ -128,7 +112,6 @@ def _item_coords(item, T, BH, H):
 
 
 def _side_pitch(pitches, side):
-    """The token pitch (bytes) of the side's tensor: pitches = (that of q, that of k)."""
     return Int64(cutlass.select_(side != 0, pitches[1], pitches[0]))
 
 
@@ -138,7 +121,6 @@ def _rows_base(qk, pitches, side, bb, hh, rg, S, H, t):
 
 
 def _load_rows(afn, base, rstride, rg, nv, live=None):
-    """A fragments of rows rg, rg + 8 into afn[4a + 0/1], afn[4a + 2/3] (channels 16a + 4t + 0..3); zero from row nv."""
 
     def ok(row):
         return Int32(row < nv) if live is None else live & Int32(row < nv)
@@ -171,7 +153,6 @@ def ntile_row(r):
 
 
 def _store_tile(stg, lane, warp, tok0, kimg, S):
-    """Store the warp's staged K' rows in the tile image at kimg: K_CHUNKS arrays of 128 16-byte rows, n-tile order."""
     rl = lane & 15
     chn = lane >> 4
     src = stg + rl * 144 + chn * 16
@@ -200,14 +181,9 @@ def qk_kernel(
     T: Int32,
     nitems: Int32,
     ncta: Int32,
-    lens_p,
     *,
     tile_pitch: cutlass.Constexpr = None,
 ):
-    """The Q'/K' pass of the CTA's share of the nitems items (side, batch, head, tile). QP, KP: the bytes between
-    consecutive tokens of q and of k. lens_p: None, or the global address of the valid prefix lengths: the tokens from
-    the length of their batch element on are then read as zeros (zero codes and block scales, outside the group
-    maxima), and a tile without a valid token is left as it is. tile_pitch: None, or K' goes to tile images."""
     tid, _, _ = cute.arch.thread_idx()
     cta, _, _ = cute.arch.block_idx()
     lane = tid & 31
@@ -277,7 +253,7 @@ def qk_kernel(
     if item_lo < item_hi:
         _, tile0, side0, _, bb0, hh0 = _item_coords(item_lo, T, BH, H)
         rg0 = tile0 * 128 + warp * 16 + g
-        nv0 = valid_len(lens_p, bb0, S)
+        nv0 = S
         _load_rows(
             afn,
             _rows_base((q_p, k_p), pitches, side0, bb0, hh0, rg0, S, H, t),
@@ -294,7 +270,7 @@ def qk_kernel(
         _, ntile, nside, _, nbb, nhh = _item_coords(nitem, T, BH, H)
         nrg = ntile * 128 + warp * 16 + g
         nok = Int32(nitem < item_hi)
-        nvn = valid_len(lens_p, cutlass.min(nbb, B - 1), S)
+        nvn = S
         _load_rows(
             afn,
             _rows_base((q_p, k_p), pitches, nside, nbb, nhh, nrg, S, H, t),
@@ -303,143 +279,131 @@ def qk_kernel(
             nvn,
             nok,
         )
-        live = cutlass.const_expr(lens_p is None) or tile * 128 < valid_len(lens_p, bb, S)
-        if live:
-            if bhs != cur:
-                cute.arch.sync_threads()
-                for it in cutlass.range_constexpr(2):
-                    idx = it * QK_THREADS + tid  # 512 chunks of 16 B
-                    r = idx >> 4
-                    cc = idx & 15
-                    w = load_invariant(
-                        Uint32, ut_p + (Int64(bh) * 4096 + Int64(r * 128 + cc * 8)) * 2, 4
+        if bhs != cur:
+            cute.arch.sync_threads()
+            for it in cutlass.range_constexpr(2):
+                idx = it * QK_THREADS + tid  # 512 chunks of 16 B
+                r = idx >> 4
+                cc = idx & 15
+                w = load_invariant(
+                    Uint32, ut_p + (Int64(bh) * 4096 + Int64(r * 128 + cc * 8)) * 2, 4
+                )
+                store_vector(
+                    sptr(Uint32, uts + r * 272 + cc * 16, 16), (w[0], w[1], w[2], w[3])
+                )
+            cute.arch.sync_threads()
+            cur = bhs
+        if cutlass.const_expr(tile_pitch is None):
+            dst = Int64(cutlass.select_(side != 0, k4_p, q4_p))
+        pre = Float32(cutlass.select_(side != 0, Float32(1.0), Float32(QPRE)))
+        tok0 = tile * 128 + warp * 16
+        pq = cute.make_rmem_tensor((16,), Float32)
+        pd = cute.make_rmem_tensor((16,), Float32)
+        pq.fill(0.0)
+        pd.fill(0.0)
+        gb = Float32(0.0)
+        if fast != 0:
+            # stage 1: z_a = x_a (diag(s_a) H16), 16-channel blocks
+            yv = cute.make_rmem_tensor((64,), Float32)
+            for a in cutlass.range_constexpr(8):
+                aa = [af[4 * a], af[4 * a + 2], af[4 * a + 1], af[4 * a + 3]]
+                for n in cutlass.range_constexpr(2):
+                    r = mma_bf16(
+                        [Float32(0.0)] * 4, aa, [hb[a * 4 + n * 2], hb[a * 4 + n * 2 + 1]]
                     )
-                    store_vector(
-                        sptr(Uint32, uts + r * 272 + cc * 16, 16), (w[0], w[1], w[2], w[3])
-                    )
-                cute.arch.sync_threads()
-                cur = bhs
-            if cutlass.const_expr(tile_pitch is None):
-                dst = Int64(cutlass.select_(side != 0, k4_p, q4_p))
-            pre = Float32(cutlass.select_(side != 0, Float32(1.0), Float32(QPRE)))
-            tok0 = tile * 128 + warp * 16
-            pq = cute.make_rmem_tensor((16,), Float32)
-            pd = cute.make_rmem_tensor((16,), Float32)
-            pq.fill(0.0)
-            pd.fill(0.0)
-            gb = Float32(0.0)
-            if fast != 0:
-                # stage 1: z_a = x_a (diag(s_a) H16), 16-channel blocks
-                yv = cute.make_rmem_tensor((64,), Float32)
-                for a in cutlass.range_constexpr(8):
-                    aa = [af[4 * a], af[4 * a + 2], af[4 * a + 1], af[4 * a + 3]]
+                    for e in cutlass.range_constexpr(4):
+                        yv[a * 8 + n * 4 + e] = r[e]
+            # stage 2: 8-point FWHT across the blocks, per in-block position
+            for pos in cutlass.range_constexpr(8):
+                for hstep in (1, 2, 4):
+                    for a in cutlass.range_constexpr(8):
+                        if (a & hstep) == 0:
+                            u0 = yv[a * 8 + pos]
+                            u1 = yv[(a + hstep) * 8 + pos]
+                            yv[a * 8 + pos] = u0 + u1
+                            yv[(a + hstep) * 8 + pos] = u0 - u1
+            for bo in cutlass.range_constexpr(8):
+                x = [yv[bo * 8 + i] * pre for i in range(8)]
+                gb = cute.arch.fmax(gb, _body_block(bo, x, pq, pd, uts, stg, sst, g, t))
+        else:
+            for bo in cutlass.range_constexpr(8):
+                acc = [Float32(0.0)] * 8
+                for s in cutlass.range_constexpr(8):
+                    aa = [af[4 * s], af[4 * s + 2], af[4 * s + 1], af[4 * s + 3]]
                     for n in cutlass.range_constexpr(2):
+                        row = 8 * (2 * bo + n) + g
+                        bv = load_vector(
+                            sptr(
+                                Uint32,
+                                hdt + row * 256 + ((4 * s + t) ^ ((row & 3) << 2)) * 8,
+                                8,
+                            ),
+                            2,
+                        )
                         r = mma_bf16(
-                            [Float32(0.0)] * 4, aa, [hb[a * 4 + n * 2], hb[a * 4 + n * 2 + 1]]
+                            [acc[4 * n], acc[4 * n + 1], acc[4 * n + 2], acc[4 * n + 3]], aa, bv
                         )
                         for e in cutlass.range_constexpr(4):
-                            yv[a * 8 + n * 4 + e] = r[e]
-                # stage 2: 8-point FWHT across the blocks, per in-block position
-                for pos in cutlass.range_constexpr(8):
-                    for hstep in (1, 2, 4):
-                        for a in cutlass.range_constexpr(8):
-                            if (a & hstep) == 0:
-                                u0 = yv[a * 8 + pos]
-                                u1 = yv[(a + hstep) * 8 + pos]
-                                yv[a * 8 + pos] = u0 + u1
-                                yv[(a + hstep) * 8 + pos] = u0 - u1
-                for bo in cutlass.range_constexpr(8):
-                    x = [yv[bo * 8 + i] * pre for i in range(8)]
-                    gb = cute.arch.fmax(gb, _body_block(bo, x, pq, pd, uts, stg, sst, g, t))
-            else:
-                for bo in cutlass.range_constexpr(8):
-                    acc = [Float32(0.0)] * 8
-                    for s in cutlass.range_constexpr(8):
-                        aa = [af[4 * s], af[4 * s + 2], af[4 * s + 1], af[4 * s + 3]]
-                        for n in cutlass.range_constexpr(2):
-                            row = 8 * (2 * bo + n) + g
-                            bv = load_vector(
-                                sptr(
-                                    Uint32,
-                                    hdt + row * 256 + ((4 * s + t) ^ ((row & 3) << 2)) * 8,
-                                    8,
-                                ),
-                                2,
-                            )
-                            r = mma_bf16(
-                                [acc[4 * n], acc[4 * n + 1], acc[4 * n + 2], acc[4 * n + 3]], aa, bv
-                            )
-                            for e in cutlass.range_constexpr(4):
-                                acc[4 * n + e] = r[e]
-                    x = [acc[i] * pre for i in range(8)]
-                    gb = cute.arch.fmax(gb, _body_block(bo, x, pq, pd, uts, stg, sst, g, t))
-            # compensation channels: Q [dq U | q1 U], K [k1 U | dk U]; gc: the larger block scale of either half
-            gc = [Float32(0.0)] * 2
-            for ci in cutlass.range_constexpr(2):
-                for bp in cutlass.range_constexpr(2):
-                    nb = 2 * bp
-                    v = [Float32(0.0)] * 8
-                    for e in cutlass.range_constexpr(4):
-                        pqa = pq[4 * nb + e]
-                        pqb = pq[4 * (nb + 1) + e]
-                        pda = pd[4 * nb + e]
-                        pdb = pd[4 * (nb + 1) + e]
-                        if ci == 0:
-                            v[e] = Float32(cutlass.select_(side != 0, pqa, pda))
-                            v[4 + e] = Float32(cutlass.select_(side != 0, pqb, pdb))
-                        else:
-                            v[e] = Float32(cutlass.select_(side != 0, pda, pqa))
-                            v[4 + e] = Float32(cutlass.select_(side != 0, pdb, pqb))
-                    cw0, sc0, *_ = _quant_block(v[0], v[1], v[4], v[5])
-                    cw1, sc1, *_ = _quant_block(v[2], v[3], v[6], v[7])
-                    gc[ci] = cute.arch.fmax(gc[ci], cute.arch.fmax(sc0, sc1))
-                    _emit(stg, sst, g, t, Int32(8 + 2 * ci + bp), cw0, cw1, sc0, sc1)
-            isk = Int32(side == 1)
-            groups = (gb, gc[0], gc[1])
-            for j in cutlass.range_constexpr(3):
-                gm[j] = cute.arch.fmax(
-                    gm[j], Float32(cutlass.select_(isk != 0, Float32(0.0), groups[j]))
-                )
-            for j in cutlass.range_constexpr(3):
-                gm[3 + j] = cute.arch.fmax(
-                    gm[3 + j], Float32(cutlass.select_(isk != 0, groups[j], Float32(0.0)))
-                )
-            cute.arch.sync_warp()
-            # codes: 16 rows x 128 B (tile_pitch: K' to the tile images that many bytes apart from k4_p, zero past S)
-            if cutlass.const_expr(tile_pitch is None):
-                _store_rows(stg, lane, tok0, dst, bb, hh, S, H)
-            elif side == 0:
-                _store_rows(stg, lane, tok0, q4_p, bb, hh, S, H)
-            else:
-                _store_tile(stg, lane, warp, tok0, k4_p + Int64(bh * T + tile) * tile_pitch, S)
-            # provisional scales: 16 rows x 3 atoms x 8 B
-            pbase = prov_p + ((Int64(side) * Int64(BH) + Int64(bh)) * Int64(T) + Int64(tile)) * (
-                2 * TILE_SCALES
+                            acc[4 * n + e] = r[e]
+                x = [acc[i] * pre for i in range(8)]
+                gb = cute.arch.fmax(gb, _body_block(bo, x, pq, pd, uts, stg, sst, g, t))
+        # compensation channels: Q [dq U | q1 U], K [k1 U | dk U]; gc: the larger block scale of either half
+        gc = [Float32(0.0)] * 2
+        for ci in cutlass.range_constexpr(2):
+            for bp in cutlass.range_constexpr(2):
+                nb = 2 * bp
+                v = [Float32(0.0)] * 8
+                for e in cutlass.range_constexpr(4):
+                    pqa = pq[4 * nb + e]
+                    pqb = pq[4 * (nb + 1) + e]
+                    pda = pd[4 * nb + e]
+                    pdb = pd[4 * (nb + 1) + e]
+                    if ci == 0:
+                        v[e] = Float32(cutlass.select_(side != 0, pqa, pda))
+                        v[4 + e] = Float32(cutlass.select_(side != 0, pqb, pdb))
+                    else:
+                        v[e] = Float32(cutlass.select_(side != 0, pda, pqa))
+                        v[4 + e] = Float32(cutlass.select_(side != 0, pdb, pqb))
+                cw0, sc0, *_ = _quant_block(v[0], v[1], v[4], v[5])
+                cw1, sc1, *_ = _quant_block(v[2], v[3], v[6], v[7])
+                gc[ci] = cute.arch.fmax(gc[ci], cute.arch.fmax(sc0, sc1))
+                _emit(stg, sst, g, t, Int32(8 + 2 * ci + bp), cw0, cw1, sc0, sc1)
+        isk = Int32(side == 1)
+        groups = (gb, gc[0], gc[1])
+        for j in cutlass.range_constexpr(3):
+            gm[j] = cute.arch.fmax(
+                gm[j], Float32(cutlass.select_(isk != 0, Float32(0.0), groups[j]))
             )
-            for m in cutlass.range_constexpr(2):
-                idx = lane + 32 * m
-                if idx < 48:
-                    rl = idx // 3
-                    at = idx - rl * 3
-                    sv = load_vector(sptr(Uint32, sst + rl * 24 + at * 8, 8), 2)
-                    rw = warp * 16 + rl
-                    st_global_b32_v2_hint(
-                        pbase + (at * 512 + (rw & 31) * 16 + (rw >> 5) * 4) * 2,
-                        sv[0],
-                        sv[1],
-                        "evict_last",
-                    )
-            cute.arch.sync_warp()
+        for j in cutlass.range_constexpr(3):
+            gm[3 + j] = cute.arch.fmax(
+                gm[3 + j], Float32(cutlass.select_(isk != 0, groups[j], Float32(0.0)))
+            )
+        cute.arch.sync_warp()
+        # codes: 16 rows x 128 B (tile_pitch: K' to the tile images that many bytes apart from k4_p, zero past S)
+        if cutlass.const_expr(tile_pitch is None):
+            _store_rows(stg, lane, tok0, dst, bb, hh, S, H)
+        elif side == 0:
+            _store_rows(stg, lane, tok0, q4_p, bb, hh, S, H)
         else:
-            # a tile past the valid length writes no codes, and zero provisional scales: the encode kernel reads them
-            pbase = prov_p + ((Int64(side) * Int64(BH) + Int64(bh)) * Int64(T) + Int64(tile)) * (
-                2 * TILE_SCALES
-            )
-            if tid < TILE_SCALES // 8:
-                store_vector(
-                    gptr(Uint32, pbase + Int64(tid) * 16, 16),
-                    (Uint32(0), Uint32(0), Uint32(0), Uint32(0)),
+            _store_tile(stg, lane, warp, tok0, k4_p + Int64(bh * T + tile) * tile_pitch, S)
+        # provisional scales: 16 rows x 3 atoms x 8 B
+        pbase = prov_p + ((Int64(side) * Int64(BH) + Int64(bh)) * Int64(T) + Int64(tile)) * (
+            2 * TILE_SCALES
+        )
+        for m in cutlass.range_constexpr(2):
+            idx = lane + 32 * m
+            if idx < 48:
+                rl = idx // 3
+                at = idx - rl * 3
+                sv = load_vector(sptr(Uint32, sst + rl * 24 + at * 8, 8), 2)
+                rw = warp * 16 + rl
+                st_global_b32_v2_hint(
+                    pbase + (at * 512 + (rw & 31) * 16 + (rw >> 5) * 4) * 2,
+                    sv[0],
+                    sv[1],
+                    "evict_last",
                 )
+        cute.arch.sync_warp()
     for i in cutlass.range_constexpr(6):
         mv = warp_max(gm[i])
         if lane == 0:

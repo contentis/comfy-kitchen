@@ -14,7 +14,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute.typing import Int32
 
-from ...common.dsl import nanosleep
+from cutlass.experimental.primitives import nanosleep
 from ...common.mem import sptr, store_vector
 from ...constants import HEAD_DIM
 from .mma import MEANS_TILER
@@ -22,7 +22,6 @@ from .mma import MEANS_TILER
 
 @cute.jit
 def poll_slot(producer, empty_ptr, sleep_ns: cutlass.Constexpr):
-    """Wait for the producer's next free slot by try_wait probes sleep_ns apart, not the pipeline's blocking wait."""
     state = producer._PipelineProducer__state
     bar = empty_ptr + state.index
     done = cutlass.select_(cute.arch.mbarrier_try_wait(bar, state.phase), Int32(1), Int32(0))
@@ -33,7 +32,6 @@ def poll_slot(producer, empty_ptr, sleep_ns: cutlass.Constexpr):
 
 @cute.jit
 def spin_slot(producer, empty_ptr):
-    """Wait for the producer's next free ring slot by a loop on test_wait."""
     state = producer._PipelineProducer__state
     bar = empty_ptr + state.index
     phase = state.phase
@@ -49,7 +47,6 @@ class LoadRole:
     def load_warp(
         self, qk_args, v_args, vm_args, pipeline_args, cluster_args, sched_args, n_kv_tiles, tidx
     ):
-        """The load warp over its work tiles; the operands are those of kernel._run_load_warp."""
         (
             tma_atom_q,
             mQ_qdl,
@@ -206,7 +203,6 @@ class LoadRole:
 
     @cute.jit
     def poll_empty(self, producer, empty_ptr):
-        """Wait for the producer's next free slot: spin_slot with load_sleep_ns = 0, poll_slot otherwise."""
         if cutlass.const_expr(self.load_sleep_ns == 0):
             spin_slot(producer, empty_ptr)
         else:

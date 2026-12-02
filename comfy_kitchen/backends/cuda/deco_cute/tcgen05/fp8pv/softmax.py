@@ -1,27 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Softmax warpgroups of the attention kernel: S_j(i) -> P_j(i) for the KV tiles i of a work tile.
-
-One 128-row Q tile per warpgroup, a thread per row.
-Skip correction:
-    * A row keeps its anchor m (the running row maximum) unless the tile maximum exceeds it by more than
-      T = RESCALE_THRESHOLD binades; only then is O_j rescaled.
-    * P is pre-scaled by s_P = 2^P_PRESCALE_LOG2 = 2^floor(log2 448 - T) = 16, so P = s_P 2^(c (s - m)) stays below
-      the largest E4M3 value while the anchor lags by up to T binades.
-I-ExpCast:
-    * c, the multiplier of the raw scores in log2 units, is a power of two of at least 2^MIN_SCORE_LOG2 (the
-      preparation's score scale); c SUBNORMAL_ULPS 2^-149 is then an f32 subnormal.
-    * Each score pair lands with one fma.rn.f32x2 on the subnormal grid at SUBNORMAL_ULPS ulps per log2 unit, where
-      one saturating u16 pack reads the f16 bits of 2^t, without an exponential instruction. Two pairs become four
-      E4M3 codes with two converts.
-Row sum of P and V smoothing:
-    * The row sum is not formed here: the PV MMA accumulates the sums of P over each KV tile in the columns of O_j
-      after V (mma.py).
-    * After every batch of vs_tiles KV tiles a thread loads its row's eight tile sums, writes them as BF16 into its
-      row of the warpgroup's means A operand, zeroes the columns for the next batch and adds them to the row sum it
-      keeps in a register. At the end of the work tile it leaves that row sum in column 128 of O_j for the epilogue.
-"""
+"""Softmax warpgroups of the attention kernel: S_j(i) -> P_j(i) for the KV tiles i of a work tile."""
 
 import math
 from typing import Tuple
@@ -31,7 +11,7 @@ import cutlass.cute as cute
 from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.typing import Float32, Int32, Uint32
 
-from ...common.dsl import Tcgen05Fence, tcgen05_fence
+from cutlass.experimental.primitives import Tcgen05Fence, tcgen05_fence
 from ...common.expmath import (
     bf16x2,
     ex2_sub_f16x2,
@@ -42,7 +22,7 @@ from ...common.expmath import (
 )
 from ...common.mem import sptr, store_vector
 from ...constants import E4M3_MAX, RESCALE_THRESHOLD, SUBNORMAL_ULPS
-from ..tmem import ld_tmem_f32, st_tmem_f32
+from ..ptx import ld_tmem_f32, st_tmem_f32
 
 # P pre-scale: s_P = 2^floor(log2(largest finite E4M3) - T)
 P_PRESCALE_LOG2 = int(math.log2(E4M3_MAX) - RESCALE_THRESHOLD)
@@ -56,9 +36,6 @@ class SoftmaxRole:
 
     @cute.jit
     def exp_cast(self, tTMEM_LOADrS, tTMEM_STORErS_x4, fma_ab):
-        """I-ExpCast of a tile's scores into the E4M3 codes of the P store registers: each score pair lands with one
-        fma.rn.f32x2 ((t + 15) * 2^-139 = S * a + b from the raw scores, straight onto the subnormal grid; fma_ab =
-        (a, b)) and one saturating pack, and two landed pairs become four E4M3 codes."""
         p8 = cute.recast_tensor(tTMEM_STORErS_x4, Int32)
         for q in cutlass.range_constexpr(cute.size(tTMEM_LOADrS) // 4):
             e01 = ex2_sub_f16x2(tTMEM_LOADrS[4 * q], tTMEM_LOADrS[4 * q + 1], fma_ab[0], fma_ab[1])
@@ -79,7 +56,6 @@ class SoftmaxRole:
         tensor_args: Tuple,
         vs: Tuple,
     ):
-        """One KV tile of a softmax warpgroup: S_j(i) -> P_j(i); stats_args: (anchor, row sum of P so far)."""
         row_max, row_sum = stats_args
         vs_row, step, kv_begin = vs
         cS, is_last_iter = iter_args
@@ -177,25 +153,11 @@ class SoftmaxRole:
         # tile i - 1 ended a means batch (PV_j(i - 1) completed: the credit above); never in a work tile's first step
         # (column 128 may still hold the previous row sum for the epilogue)
         take = (step >= 1) & (tile & (self.vs_tiles - 1) == self.vs_tiles - 1)
-        if cutlass.const_expr(self.vs_batched):
-            # once per batch: its block sums from O_j into the means A operand and the row sum, and the columns
-            # zeroed before PV_j(i) adds to them
-            if take:
-                tcgen05_fence(Tcgen05Fence.AFTER_THREAD_SYNC)
-                sums = self.vs_load(vs_row)
-                cute.arch.fence_view_async_tmem_load()
-                st_tmem_f32(vs_row[2], [Float32(0.0)] * 8)
-                self.vs_put(vs_row, sums)
-                cute.arch.fence_view_async_shared()
-                row_sum = row_sum + tree_sum(sums)
-        else:
-            # the block sums of a batch are loaded and the columns PV_j(i) adds to are zeroed here, ahead of the P
-            # stores (not between them and the P-full commit), while no PV_j runs (a PV writes all its columns)
-            tcgen05_fence(Tcgen05Fence.AFTER_THREAD_SYNC)
-            sums = self.vs_load(vs_row)
-            if take:
-                cute.arch.fence_view_async_tmem_load()
-                st_tmem_f32(vs_row[2], [Float32(0.0)] * 8)
+        tcgen05_fence(Tcgen05Fence.AFTER_THREAD_SYNC)
+        sums = self.vs_load(vs_row)
+        if take:
+            cute.arch.fence_view_async_tmem_load()
+            st_tmem_f32(vs_row[2], [Float32(0.0)] * 8)
         # P_j(i): three of its four 32-key slices before the P-full commit, the last one after it (the last K phase
         # of PV_j(i) waits for the P-tail arrive)
         p_slices = cute.size(tTMEM_STOREtS_x4.shape[2])
@@ -214,17 +176,14 @@ class SoftmaxRole:
                 tTMEM_STORErS_x4[None, None, i],
                 tTMEM_STOREtS_x4[None, None, i],
             )
-        if cutlass.const_expr(not self.vs_batched):
-            # the sums of the batch reach the A operand before the P-tail arrive: the means MMA follows PV_j(i)
-            if take:
-                self.vs_put(vs_row, sums)
-                cute.arch.fence_view_async_shared()
+        if take:
+            self.vs_put(vs_row, sums)
+            cute.arch.fence_view_async_shared()
         cute.arch.fence_view_async_tmem_store()
         cute.arch.mbarrier_arrive(p_tail_stage_ptr)
-        if cutlass.const_expr(not self.vs_batched):
-            if take:
-                cute.arch.fence_view_async_tmem_load()
-                row_sum = row_sum + tree_sum(sums)
+        if take:
+            cute.arch.fence_view_async_tmem_load()
+            row_sum = row_sum + tree_sum(sums)
         if not is_last_iter:
             si_peek_status = mma_si_consumer.try_wait()
 
@@ -247,7 +206,6 @@ class SoftmaxRole:
         col,
         acc_scale,
     ):
-        """One column chunk of O_j (columns col..) times acc_scale."""
         tTMrO = cute.make_rmem_tensor(tTMEM_LOADcO.shape, self.pv_acc_dtype)
         cute.copy(
             tiled_tmem_load,
@@ -266,7 +224,6 @@ class SoftmaxRole:
 
     @cute.jit
     def rescale_o(self, pv_thr_mma, tOtO, acc_scale):
-        """O_j rows *= acc_scale (1 where the anchor stayed) over all columns: V and the block sums of P after it."""
         cO = cute.make_identity_tensor((self.pv_mma_tiler[0], self.pv_mma_tiler[1]))
         tOcO = pv_thr_mma.partition_C(cO)
         chunk_cols = 16
@@ -316,12 +273,10 @@ class SoftmaxRole:
                 )
 
     def vs_load(self, vs_row):
-        """TMEM load of the eight block sums of this thread's row (columns 128..135 of O_j), waited for by vs_put."""
         return ld_tmem_f32(vs_row[2], 8)
 
     @cute.jit
     def vs_put(self, vs_row, sums):
-        """The block sums `sums` (vs_load) as the BF16 K slots 0..7 of this thread's row of the means A operand."""
         cute.arch.fence_view_async_tmem_load()
         words = tuple(bf16x2(sums[2 * w], sums[2 * w + 1]) for w in range(4))
         store_vector(sptr(Uint32, vs_row[0], 16), words)
@@ -337,7 +292,6 @@ class SoftmaxRole:
         sched_args: Tuple,
         vs_row: Tuple,
     ):
-        """Softmax warpgroup `wg` over its work tiles; the operands are those of kernel._run_softmax."""
         tStS, sVecWG, tOtOi, pv_thr_mma, o_done_ptr, p_tail_ptr = tensor_args
         p_tail_stage_ptr = p_tail_ptr + wg
         mma_si_consumer, si_epi_producer, pi_mma_producer = pipeline_args

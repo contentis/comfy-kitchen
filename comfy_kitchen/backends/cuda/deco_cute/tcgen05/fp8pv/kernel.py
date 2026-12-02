@@ -2,30 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Modified by Comfy Kitchen.
 
-"""The attention kernel of the tcgen05 targets (sm_100a, sm_103a), in a ping-pong schedule.
-
-NVFP4 Q'K' + FP8 P x E4M3 V with BF16 output. Persistent warp-specialized CTAs hold two 128-row Q tiles (one softmax
-warpgroup each) that share one physical S tile in TMEM, with independent FP8 P tiles and O accumulators.
-
-Warp roles:
-    warps 0-3, 4-7   softmax warpgroups 0 and 1: S_j -> P_j (softmax.py)
-    warps 8-11       epilogue warpgroup: the epilogue of both O tiles (epilogue.py)
-    warp 12          MMA warp: QK0, PV0, QK1, PV1 per KV tile (../qk.py, mma.py), K(i) and V(i-1) from one ring slot
-    warp 13          load warp: the TMA loads of Q', K', V and the v_mean rows
-    warp 14          store warp: the TMA stores of O
-    warp 15          idle (it hands its registers to the softmax warpgroups)
-Kernel object (PingPongAttention):
-    __init__   configuration
-    __call__   host-side setup of a launch: operand layouts, TMA atoms, the CTA's shared memory
-    kernel     the CTA body: the setup of the CTA, then one branch per warp role
-    _run_*     the operands of the load, MMA and softmax roles; the epilogue's loop over the work tiles is in its branch
-Elsewhere: the roles' loops and steps (load.py, mma.py, softmax.py, epilogue.py), the host entry (launch.py), the
-per-target schedule constants.
-MMAs:
-    * QK: the compile target's (../qk.py). PV: issued in K phases of pv_k keys (mma.py), N = 144 against [V | ones].
-    * The columns of O_j after V take the sums of P over each KV tile: the row sum of exactly the P that the PV
-      multiplies, and the weights of the means of V smoothing (mma.py).
-"""
+"""The attention kernel of the tcgen05 targets (sm_100a, sm_103a), in a ping-pong schedule."""
 
 import dataclasses
 from typing import NamedTuple, Tuple
@@ -43,7 +20,7 @@ from cutlass.cutlass_dsl import min as dsl_min
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 from ... import target
-from ...common.dsl import Tcgen05Fence, tcgen05_fence
+from cutlass.experimental.primitives import Tcgen05Fence, tcgen05_fence
 from ...common.mem import load_invariant
 from types import SimpleNamespace as State
 from ...constants import HEAD_DIM
@@ -77,9 +54,6 @@ class Tuning(NamedTuple):
     # The rescale of O_j (the anchor moved) loops over its 16-column chunks instead of being unrolled into the
     # softmax step.
     rescale_loop: bool
-    # The softmax step does the bookkeeping of a means batch (block-sum read-back, zeroing, A-operand store, row-sum
-    # add) in one branch on the step after the batch ended.
-    vs_batched: bool
 
 
 TUNING = {
@@ -87,13 +61,11 @@ TUNING = {
         load_sleep_ns=32,
         s_probe=False,
         rescale_loop=True,
-        vs_batched=False,
     ),
     "sm_103": Tuning(
         load_sleep_ns=0,
         s_probe=True,
         rescale_loop=False,
-        vs_batched=False,
     ),
 }
 
@@ -123,15 +95,10 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         rank: int,
         cluster_m: int = 1,
         split: bool = False,
-        pdl: bool = True,
     ):
         self.sm_count = sm_count
         # split: only the tail units after n_full, each split along KV into n_parts pieces merged in the epilogue
         self.split = split
-        # pdl: the split launch follows a main launch, so it launches as its programmatic dependent; without a main
-        # launch it follows the kernels that wrote its scale and counters (the preparation) and must see their
-        # writes, so it launches normally
-        self.pdl = pdl
         self.qk_acc_dtype = Float32
         self.pv_acc_dtype = Float32
         self.v_dtype = cutlass.Float8E4M3FN
@@ -142,7 +109,6 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         self.load_sleep_ns = tune.load_sleep_ns
         self.s_probe = tune.s_probe
         self.rescale_loop = tune.rescale_loop
-        self.vs_batched = tune.vs_batched
         self.kv_stage = KV_STAGE
         # V smoothing (mma.py): a means batch has vs_tiles KV tiles and as many v_mean rows. The sum of P over KV tile
         # t is in column 128 + t % 8 of O_j and becomes K slot t % 8 of the means MMA's A operand (K slot = column)
@@ -218,7 +184,6 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         self.epi_stage = 2
 
     def _shared_storage(self, o_smem_layout_staged, qk_fields, vs_layouts):
-        """Return the struct of the CTA's shared memory; vs_layouts: the A and B layouts of the means MMA's operands."""
         MemRange, Align = cute.struct.MemRange, cute.struct.Align
         sMA_l, sMB_l = vs_layouts
         fields = dict(
@@ -499,7 +464,6 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
             min_blocks_per_mp=1,
             # the KV-split launch reads only the inputs and writes other O rows than the main launch, so it is
             # launched as its programmatic dependent
-            use_pdl=self.split and self.pdl,
         )
 
     def _make_pipelines(self, storage, cluster_layout_vmnk):
@@ -620,7 +584,6 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         )
 
     def _smem_tensors(self, storage, q_layout, k_layout, qk_sf_layouts, v_layout, o_layout):
-        """Return the tensors of the shared storage by their staged layouts: sQ, sK, QK scale factors, sV, sO, sVec."""
         sQ, sK, qk_sf_smem = self.qk.smem_tensors(storage, q_layout, k_layout, qk_sf_layouts)
         # sK and sV are the K' and V halves of the K/V ring slots: V sits kv_half_bytes after K in a slot
         sV_ptr = cute.recast_ptr(
@@ -638,7 +601,6 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         return sQ, sK, qk_sf_smem, sV, sO, sVec
 
     def _role_storage(self, st):
-        """The shared storage as the calling role's own instance: its field pointers are derived in its branch."""
         return self.shared_storage(st.storage.base)
 
     def _tile_scheduler(self, params):
@@ -856,7 +818,6 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
 
     @cute.jit
     def _run_load_warp(self, st):
-        """Run the load warp (load.py) with its operands from the state."""
         storage = self._role_storage(st)
         tile_sched, work_tile = st.tile_sched, st.work_tile
         self.load_warp(
@@ -887,7 +848,6 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
 
     @cute.jit
     def _run_mma_warp(self, st):
-        """Run the MMA warp (mma.py) with its operands from the state."""
         storage, pipes = self._role_storage(st), st.pipes
         tmem_ptr = st.tmem.retrieve_ptr(self.qk_acc_dtype)
         tStS = cute.make_tensor(tmem_ptr + self.tmem_s_offset, st.s_tmem_layout)
@@ -897,9 +857,6 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
 
         idesc_pv = self.pv_idesc()
         v_addr0 = Int32(storage.sK.data_ptr().toint()) + self.kv_half_bytes
-        sq_addr = None
-        if cutlass.const_expr(self.qk.q_tmem):
-            sq_addr = Int32(storage.sQ.data_ptr().toint())
         # K/V ring slot empty barriers (the load warp's kv_empty_ptr)
         kv_empty_addr = Int32(storage.load_kv_mbar_ptr.data_ptr().toint()) + self.kv_stage * 8
         ones_addr = Int32(storage.sOnes.data_ptr().toint())
@@ -917,7 +874,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
             qk_mma,
             tStS,
             (tmem_base, o0_addr, o1_addr, p0_addr, p1_addr, idesc_pv),
-            (v_addr0, sq_addr, kv_empty_addr, ones_addr, smem_base, st.p_tail_ptr),
+            (v_addr0, kv_empty_addr, ones_addr, smem_base, st.p_tail_ptr),
             ones_u32,
             (
                 pipes.mma_s0_producer,
@@ -990,7 +947,6 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         )
 
     def _epilogue_operands(self, st):
-        """Return what the epilogue warpgroup reads for every work tile."""
         score_scale = ld_global_nc_f32(st.score_scale_addr)
         scale_output = load_invariant(Float32, st.v_scale_addr)
         tmem_ptr = st.tmem.retrieve_ptr(self.qk_acc_dtype)
@@ -1014,7 +970,6 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
 
     @cute.jit
     def _epilogue_work_tile(self, st, epi, epi_pipes, work_tile):
-        """Run the epilogue of both O tiles of a work tile (epilogue.py); return epi_pipes as they are after it."""
         s0_epi_consumer, s1_epi_consumer, mma_epi_consumer, epi_store_producer = epi_pipes
         if cutlass.const_expr(self.split):
             # both O tiles in one pass: publish first, then merge (the two merges run on different SMs)
@@ -1053,7 +1008,6 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         return s0_epi_consumer, s1_epi_consumer, mma_epi_consumer, epi_store_producer
 
     def kv_range(self, work_tile, n_kv_tiles):
-        """Return (first KV tile, KV tile count) of a work item: the whole row, or one KV piece of a split unit."""
         if cutlass.const_expr(self.split):
             return work_tile.tile_idx[KV_BEGIN], work_tile.tile_idx[KV_TILES]
         return 0, n_kv_tiles

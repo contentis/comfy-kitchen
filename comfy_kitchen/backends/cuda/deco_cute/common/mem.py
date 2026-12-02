@@ -9,10 +9,10 @@
 
 import cutlass
 import cutlass.cute as cute
-from cutlass.cute.typing import Int32, Int64, Uint8
+from cutlass.cute.typing import Int64, Uint8
 from cutlass.cutlass_dsl import T
 
-from .dsl import LoadCacheModifier, cp_async_shared_global
+from cutlass.experimental.primitives import LoadCacheModifier, cp_async_shared_global
 
 
 def gptr(dtype, addr, align=None):
@@ -45,13 +45,6 @@ def load_invariant(dtype, addr, n=None):
     if n is None:
         return ptr.load(is_invariant=True)
     return ptr.load(alignment=n * dtype.width // 8, count=n, is_invariant=True)
-
-
-def valid_len(lengths, batch, sequence):
-    if lengths is None:
-        return sequence
-    length = load_invariant(Int32, Int64(lengths) + Int64(batch) * Int64(4))
-    return cutlass.max(cutlass.min(length, Int32(sequence)), Int32(0))
 
 
 def cp_async16(dst, src, nbytes=None):

@@ -68,8 +68,6 @@ def _prepare(
         bh,
         spare,
         fused,
-        None,
-        None,
     ).launch(grid=(bh + spare, 1, 1), block=(EIG_THREADS, 1, 1), stream=stream)
     if cutlass.const_expr(not fused):
         v_kernel(
@@ -84,7 +82,6 @@ def _prepare(
             spare,
             units,
             v_ctas,
-            None,
         ).launch(grid=(v_ctas, 1, 1), block=(V_THREADS, 1, 1), stream=stream)
     qk_kernel(
         q.iterator.toint(),
@@ -103,7 +100,6 @@ def _prepare(
         tiles,
         2 * units,
         qk_ctas,
-        None,
         tile_pitch=STAGE,
     ).launch(grid=(qk_ctas, 1, 1), block=(QK_THREADS, 1, 1), stream=stream)
     encode_kernel(
@@ -192,5 +188,4 @@ def deco(
         full,
         split,
         middle,
-        None,
     ).launch(grid=(full + 2 * split, 1, 1), block=(NTHREADS, 1, 1), smem=SMEM_BYTES, stream=stream)

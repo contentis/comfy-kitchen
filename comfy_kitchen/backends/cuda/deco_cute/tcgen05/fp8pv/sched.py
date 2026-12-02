@@ -23,7 +23,6 @@ class TileSchedParams:
         self.n_full = n_full
 
     def _objs(self):
-        """The fields in the order the constructor takes them."""
         return [self.problem_shape_mhb, self.n_full]
 
     def __extract_mlir_values__(self):
@@ -52,7 +51,6 @@ class TileScheduler:
         self.num_persistent_sm = cute.size(grid_shape)
 
     def _block_count(self, params):
-        """The work items of the launch."""
         return params.n_full
 
     def get_current_work(self):
@@ -69,7 +67,6 @@ class TileScheduler:
         return extract_mlir_values(self._current_work_linear_idx)
 
     def __new_from_mlir_values__(self, values):
-        """This scheduler at another work position."""
         assert len(values) == 1
         idx = new_from_mlir_values(self._current_work_linear_idx, values)
         return type(self)(self._params, idx, self._grid_shape)
@@ -89,7 +86,6 @@ class SplitTileSchedParams(TileSchedParams):
 
 class SplitTileScheduler(TileScheduler):
     def _block_count(self, params):
-        """The whole units, then n_parts KV pieces of each remaining unit."""
         num_units = cute.size(self._problem_shape_mhb)
         return params.n_full + (num_units - params.n_full) * params.n_parts
 

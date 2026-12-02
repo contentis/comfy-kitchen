@@ -19,7 +19,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from .. import target
 from ..constants import E2M1_MAX, E4M3_MAX, SUBNORMAL_ULPS
-from .dsl import (
+from cutlass.experimental.primitives import (
     FPRoundingMode,
     SaturationMode,
     convert,

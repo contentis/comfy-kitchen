@@ -2,20 +2,35 @@
 # SPDX-License-Identifier: Apache-2.0
 # Modified by Comfy Kitchen.
 
+import cutlass
+import cutlass.cute as cute
+from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.typing import Float32, Int32, Int64
 from cutlass.cutlass_dsl import dsl_user_op
+from cutlass.experimental.primitives import (
+    CTAGroup,
+    ReductionKind,
+    Tcgen05LdStShape,
+    Tcgen05MMAKind,
+    Tcgen05Wait,
+    make_tmem_ptr,
+    tcgen05_ld,
+    tcgen05_ld_red,
+    tcgen05_mma,
+    tcgen05_st,
+    tcgen05_wait,
+)
 
 from comfy_kitchen.backends.cuda.cute.ptx import asm, i32, i64, u32
 
+from ..common.mem import sptr
 
-# -------------------------------------------------------------------------------- MMA and descriptors
+
 def smem_desc_hi(sbo_bytes: int, layout: int) -> int:
-    """Return the high word of a tcgen05 shared-memory matrix descriptor: SBO (16B units), version 1, layout."""
     return ((sbo_bytes >> 4) & 0x3FFF) | (1 << 14) | (layout << 29)
 
 
 def smem_desc_sw128(addr):
-    """Return the K-major SWIZZLE_128B UMMA shared-memory descriptor of addr (8-row groups 1024 B apart)."""
     return (
         Int64((addr >> 4) & 0x3FFF)
         | Int64(1 << 16)
@@ -26,7 +41,6 @@ def smem_desc_sw128(addr):
 
 
 def smem_desc_mn_sw128(addr):
-    """Return the MN-major SW128 shared-memory descriptor of addr: 64 channels by 8 tokens per 1024-byte atom."""
     return (
         Int64((addr >> 4) & 0x3FFF)
         | Int64(64 << 16)
@@ -37,18 +51,15 @@ def smem_desc_mn_sw128(addr):
 
 
 def idesc_bf16(m, n):
-    """Return the kind::f16 instruction descriptor of an M = m, N = n MMA: BF16 x BF16 -> F32, both K-major."""
     return (1 << 4) | (1 << 7) | (1 << 10) | ((n >> 3) << 17) | ((m >> 4) << 24)
 
 
 def idesc_tf32(m, n):
-    """Return the kind::tf32 instruction descriptor of an M = m, N = n MMA: TF32 x TF32 -> F32, both K-major."""
     return (1 << 4) | (2 << 7) | (2 << 10) | ((n >> 3) << 17) | ((m >> 4) << 24)
 
 
 @dsl_user_op
 def tc_mma_f8f6f4(d_addr, a_addr, b_desc, idesc, acc, collector: str, *, loc=None, ip=None):
-    """tcgen05.mma of kind::f8f6f4, A in TMEM, from the caller's elected thread: D += A B if acc != 0, else D = A B."""
     asm(
         "{\n"
         "  .reg .pred p;\n"
@@ -116,7 +127,6 @@ def tc_mma_means(
     )
 
 
-# -------------------------------------------------------------------------------- Barriers and waits
 @dsl_user_op
 def mbar_wait_bounded(addr, parity, *, loc=None, ip=None):
     """Wait for the phase of parity `parity` of the mbarrier at the shared address addr by mbarrier.try_wait probes;
@@ -152,11 +162,8 @@ def tc_commit_means(smem, stage, bar_off: int, *, loc=None, ip=None):
     )
 
 
-# -------------------------------------------------------------------------------- Conversions and packed arithmetic
 @dsl_user_op
 def e2m1x8_to_f32x8(w, *, loc=None, ip=None):
-    """Return eight f32, the code values unscaled, from a u32 word of four E2M1 code bytes (cvt.rn.f16x2.e2m1x2 per
-    byte, cvt.f32.f16); no side effects."""
     return asm(
         "{ .reg .b8 b0, b1, b2, b3; .reg .b32 h0, h1, h2, h3;\n"
         " .reg .f16 l0, u0, l1, u1, l2, u2, l3, u3;\n"
@@ -176,16 +183,87 @@ def e2m1x8_to_f32x8(w, *, loc=None, ip=None):
 
 @dsl_user_op
 def opaque_i32(x, *, loc=None, ip=None) -> Int32:
-    """Return x by mov.b32, declared with side effects: keeps an address computation at the statement that uses it."""
     return asm("mov.b32 $0, $1;", [i32(x)], Int32, side_effects=True, loc=loc, ip=ip)
 
 
-# -------------------------------------------------------------------------------- Memory access
 @dsl_user_op
 def ld_global_nc_f32(addr, *, loc=None, ip=None):
-    """Return the f32 at a global address by ld.global.nc.f32: a per-call scalar written by an earlier kernel of the
-    stream (read-only for this kernel). The epilogue warpgroup of the attention kernel reads its score scale with it
-    (fp8pv/kernel.py)."""
     return asm(
         "ld.global.nc.f32 $0, [$1];", [i64(addr)], Float32, side_effects=True, loc=loc, ip=ip
     )
+
+
+def ld_tmem_f32(addr, n):
+    values = tcgen05_ld(Tcgen05LdStShape.SHAPE_32X32B, make_tmem_ptr(addr, Float32), num=n)
+    return [values[i] for i in range(n)]
+
+
+def st_tmem_f32(addr, values):
+    if len(values) == 1:
+        data = Float32(values[0]).bitcast(Int32)
+    else:
+        data = cutlass.Vector.from_elements(tuple(values), Float32)
+    tcgen05_st(Tcgen05LdStShape.SHAPE_32X32B, make_tmem_ptr(addr, Float32), data)
+
+
+def ld_tmem_f32_x32_wait(addr):
+    values = tcgen05_ld(Tcgen05LdStShape.SHAPE_32X32B, make_tmem_ptr(addr, Float32), num=32)
+    tcgen05_wait(Tcgen05Wait.LOAD)
+    return [values[i] for i in range(32)]
+
+
+def st_tmem_16x32bx2_f32_x32_wait(addr, values):
+    data = cutlass.Vector.from_elements(tuple(values), Float32)
+    tcgen05_st(Tcgen05LdStShape.SHAPE_16X32BX2, make_tmem_ptr(addr, Float32), data, offset=32)
+    tcgen05_wait(Tcgen05Wait.STORE)
+
+
+def ld_tmem_16x32bx2_f32_x32_absmax_wait(addr, ld_red: bool):
+    shape = Tcgen05LdStShape.SHAPE_16X32BX2
+    halves, maxima = [], []
+    if ld_red:
+        for half in range(2):
+            data, maximum = tcgen05_ld_red(
+                shape,
+                make_tmem_ptr(addr + 16 * half, Float32),
+                ReductionKind.MAX,
+                num=16,
+                abs=True,
+                offset=32,
+            )
+            data = cutlass.Vector(data, dtype=Float32)
+            halves.append([data[i] for i in range(16)])
+            maxima.append(Float32(maximum))
+        tcgen05_wait(Tcgen05Wait.LOAD)
+    else:
+        for half in range(2):
+            data = tcgen05_ld(shape, make_tmem_ptr(addr + 16 * half, Float32), num=16, offset=32)
+            halves.append([data[i] for i in range(16)])
+        tcgen05_wait(Tcgen05Wait.LOAD)
+        for values in halves:
+            tree = [cute.math.abs(value) for value in values]
+            while len(tree) > 1:
+                half = len(tree) // 2
+                tree = [cute.arch.fmax(tree[i], tree[i + half]) for i in range(half)]
+            maxima.append(tree[0])
+    return halves[0] + halves[1], maxima[0], maxima[1]
+
+
+def tc_mma(d_addr, a, b_desc, idesc, acc, kind: str, a_tmem: bool):
+    with cute.arch.elect_one():
+        tcgen05_mma(
+            Tcgen05MMAKind(kind),
+            CTAGroup.CTA_1,
+            make_tmem_ptr(d_addr, Float32),
+            make_tmem_ptr(a, Float32) if a_tmem else Int64(a),
+            Int64(b_desc),
+            Int32(idesc),
+            Int32(acc) != 0,
+        )
+
+
+def tc_commit(addr):
+    """Issue tcgen05.commit from an elected lane on the mbarrier at the shared address addr: an arrival on the
+    mbarrier once the tcgen05 operations that thread issued before have completed."""
+    with cute.arch.elect_one():
+        tcgen05.commit(sptr(Int64, addr))

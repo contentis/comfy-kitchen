@@ -1,17 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Scale encoding of Q' and K' in the DeCo preparation: the encode launch, a plain launch after the Q/K pass.
-
-* In (left by the Q/K pass): the block scales of every 128-token tile as BF16 values in a write-coalesced tile layout
-  (q_sfv, k_sfv) and the maxima of the three scale groups of each tensor (gmax).
-* Out: the UE4M3 scale-factor atoms the attention's QK reads (q_sf, k_sf), with one power-of-two group scale per
-  tensor and scale group folded in; score_scale, the product of the group scales over 128 (the multiplier of the raw
-  scores in log2 units); v8_scale, the power-of-two scale of the E4M3 V.
-* Atoms: [B, H, tiles, atoms, 512], one byte per 16 channels and token; an atom per 64 channels, three at rank 32 and
-  four at rank 64. Atoms 0 and 1 hold the head channels (group scale 0), the atoms after them the two compensation
-  halves (group scales 1 and 2): at rank 32 the low and the high block pair of atom 2, at rank 64 the atoms 2 and 3.
-"""
+"""Scale encoding of Q' and K' in the DeCo preparation: the encode launch, a plain launch after the Q/K pass."""
 
 import cutlass
 import cutlass.cute as cute
@@ -27,32 +17,26 @@ ENC_G = 4  # Q/K scale tiles per staging round
 
 
 def encode_pad128(byte_offset):
-    """Return the byte offset in the staged Q/K scale tiles, whose 128-byte rows are padded to 160 bytes."""
     return (byte_offset & 127) + (byte_offset >> 7) * 160
 
 
 def _gmax(gb, word):
-    """Return float word `word` of gmax (at address gb): written by the earlier launches and only read by this one."""
     return load_invariant(Float32, gb + Int64(4 * word))
 
 
 def sfv_tile_bytes(rank):
-    """Return the bytes of a tile's BF16 block scales in the write-coalesced layout of the Q/K pass: 1024 per atom."""
     return 1024 * qk_scale_atoms(rank)
 
 
 def encode_threads(rank):
-    """Return the threads of the Q/K scale encoding: one per 16-byte chunk of a tile's BF16 scales."""
     return sfv_tile_bytes(rank) // 16
 
 
 def staged_tile_bytes(rank):
-    """Return the shared-memory bytes of one staged tile of BF16 scales (its 128-byte rows padded)."""
     return encode_pad128(sfv_tile_bytes(rank))
 
 
 def encode_stage_bytes(rank):
-    """Return the shared-memory bytes of the Q/K scale encoding: ENC_G staged tiles of Q' scales and of K' scales."""
     return ENC_G * 2 * staged_tile_bytes(rank)
 
 

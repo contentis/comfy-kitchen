@@ -24,7 +24,6 @@ class EpilogueRole:
     """The epilogue warpgroup's methods of PingPongAttention (kernel.py), which holds the attributes they read."""
 
     def _epi_copy(self, thr_mma, tOtO, dest_O):
-        """TMEM-load / SMEM-store partitions of one O tile for the epilogue warps, by name (a State)."""
         cO = cute.make_identity_tensor((self.pv_mma_tiler[0], self.pv_mma_tiler[1]))
         chunk_cols = 32 * 8 // self.o_dtype.width
         tOdO = thr_mma.partition_C(dest_O)
@@ -63,7 +62,6 @@ class EpilogueRole:
         )
 
     def _load_chunk(self, ep, i, staged=True):
-        """Return column chunk i of an O tile in registers, its staging chunk (staged) and its (row, column) views."""
         src = ep.tTMEM_LOADtO[None, 0, 0, i]
         dst = ep.tTMEM_LOADdO[None, 0, 0, i] if staged else None
         coords = ep.tTMEM_LOADoO[None, 0, 0, i]
@@ -233,7 +231,6 @@ class EpilogueRole:
 
     @cute.jit
     def load_row_sum(self, pv_thr_mma, tOtO):
-        """Row sum of P: column HEAD_DIM of O_j, where the softmax warpgroup left it at the end of the work tile."""
         cO = cute.make_identity_tensor((self.pv_mma_tiler[0], self.pv_mma_tiler[1]))
         tOcO = pv_thr_mma.partition_C(cO)
         atom = cute.make_copy_atom(
@@ -255,7 +252,6 @@ class EpilogueRole:
 
     @cute.jit
     def epilogue_tile(self, thr_mma, tensor_args, pipeline_args, scale_output, stage: int):
-        """Main launch epilogue of O tile `stage`: O times v_scale over the row sum, as BF16 into its staging tile."""
         tOtO, dest_O = tensor_args
         si_epi_consumer, mma_epi_consumer, epi_store_producer = pipeline_args
         ep = self._epi_copy(thr_mma, tOtO, dest_O)

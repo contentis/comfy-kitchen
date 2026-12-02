@@ -17,7 +17,7 @@ import cutlass.utils as utils
 from cutlass import Float32, Int32, Int64, Uint32
 
 from ...common.expmath import bf16_f32, bf16x2, e4m3x4, f2u, pow2_ceil_448, warp_max
-from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector, valid_len
+from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector
 from ...constants import KEY_TILE, V_MEAN_HEADROOM
 from ..prep.basis import GMAX_V
 
@@ -29,8 +29,6 @@ V_CTAS_PER_SM = 4
 
 @cute.jit
 def _grid_max(x: Float32, maxima: Int32, gb: Int64, tidx: Int32, lane: Int32, warp: Int32):
-    """Fold the CTA's maximum of x into word GMAX_V of gmax (gb): the warp maxima meet in maxima (shared memory), thread
-    0 reduces them and adds the result with an atomic maximum."""
     wm = warp_max(x)
     if lane == 0:
         cute.arch.store(sptr(Float32, maxima + warp * 4), wm)
@@ -47,13 +45,17 @@ def _grid_max(x: Float32, maxima: Int32, gb: Int64, tidx: Int32, lane: Int32, wa
         cute.arch.red(gptr(Uint32, word), bits, op="max", dtype="u32", sem="relaxed", scope="gpu")
 
 
-@cute.jit
-def _v_scan_body(v, v_mean, gmax, S, H, VP, NB, nunits, lens):
-    """The scan: per chunk (8 channels of a head) of every block the sum, minimum and maximum over the block's valid
-    keys, the BF16 mean mu into v_mean (row = block) and max(max - mu, mu - min) into the grid's maximum (_grid_max).
-    VP: the bytes between consecutive tokens of v. lens: None, or the global address of the valid prefix lengths: the
-    valid keys of a block are then those below the length of its batch element, and a block without valid keys gets
-    a zero mean."""
+@cute.kernel
+def v_scan_kernel(
+    v: cute.Tensor,
+    v_mean: cute.Tensor,
+    gmax: cute.Tensor,
+    S: Int32,
+    H: Int32,
+    VP: Int32,
+    NB: Int32,
+    nunits: Int32,
+):
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
@@ -77,9 +79,6 @@ def _v_scan_body(v, v_mean, gmax, S, H, VP, NB, nunits, lens):
         s0 = j * Int32(V_BLOCK)
         nvalid = cutlass.min(Int32(V_BLOCK), S - s0)
         rcp_n = Float32(1.0) / Float32(nvalid)
-        if cutlass.const_expr(lens is not None):
-            nvalid = cutlass.max(cutlass.min(nvalid, valid_len(lens, b, S) - s0), Int32(0))
-            rcp_n = Float32(1.0) / Float32(cutlass.max(nvalid, Int32(1)))
         q = tidx
         while q < nchunk:
             hh = q >> 4
@@ -130,10 +129,18 @@ def _v_scan_body(v, v_mean, gmax, S, H, VP, NB, nunits, lens):
     cute.arch.griddepcontrol_wait()
 
 
-@cute.jit
-def _v_encode_body(v, v8, v_mean, gmax, S, H, VP, NB, nunits, lens):
-    """The encode: v8 = E4M3((V - mu) / s), s the power-of-two scale of the maximum of the scan (the encode launch's
-    v8_scale), and v_mean = mu / s (exact). lens: as for _v_scan_body; the keys from the length on get zero codes."""
+@cute.kernel
+def v_encode_kernel(
+    v: cute.Tensor,
+    v8: cute.Tensor,
+    v_mean: cute.Tensor,
+    gmax: cute.Tensor,
+    S: Int32,
+    H: Int32,
+    VP: Int32,
+    NB: Int32,
+    nunits: Int32,
+):
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
@@ -153,8 +160,6 @@ def _v_encode_body(v, v8, v_mean, gmax, S, H, VP, NB, nunits, lens):
         s0 = j * Int32(V_BLOCK)
         nrows = cutlass.min(Int32(V_BLOCK), S - s0)
         nvalid = nrows
-        if cutlass.const_expr(lens is not None):
-            nvalid = cutlass.max(cutlass.min(nrows, valid_len(lens, b, S) - s0), Int32(0))
         q = tidx
         while q < nchunk:
             hh = q >> 4
@@ -188,46 +193,7 @@ def _v_encode_body(v, v8, v_mean, gmax, S, H, VP, NB, nunits, lens):
                 dst = ob + obase + Int64(r) * Int64(H) * Int64(128)
                 codes = (e4m3x4(*f[0:4]), e4m3x4(*f[4:8]))
                 store_vector(gptr(Uint32, dst, 8), codes)
-            if cutlass.const_expr(lens is not None):
-                for r in cutlass.range(nvalid, nrows, unroll=1):
-                    dst = ob + obase + Int64(r) * Int64(H) * Int64(128)
-                    store_vector(gptr(Uint32, dst, 8), (Uint32(0), Uint32(0)))
             means = tuple(bf16x2(mu[2 * e] * inv8, mu[2 * e + 1] * inv8) for e in range(4))
             store_vector(gptr(Uint32, maddr, 16), means)
             q = q + Int32(V_THREADS)
         u = u + gdim
-
-
-@cute.kernel
-def v_scan_kernel(
-    v: cute.Tensor,
-    v_mean: cute.Tensor,
-    gmax: cute.Tensor,
-    S: Int32,
-    H: Int32,
-    VP: Int32,
-    NB: Int32,
-    nunits: Int32,
-    lens: Int64,
-    LENS: cutlass.Constexpr,
-):
-    """The scan (_v_scan_body); with LENS the call has valid prefix lengths, int32 [B] at the address lens."""
-    _v_scan_body(v, v_mean, gmax, S, H, VP, NB, nunits, lens if LENS else None)
-
-
-@cute.kernel
-def v_encode_kernel(
-    v: cute.Tensor,
-    v8: cute.Tensor,
-    v_mean: cute.Tensor,
-    gmax: cute.Tensor,
-    S: Int32,
-    H: Int32,
-    VP: Int32,
-    NB: Int32,
-    nunits: Int32,
-    lens: Int64,
-    LENS: cutlass.Constexpr,
-):
-    """The encode (_v_encode_body); with LENS the call has valid prefix lengths, int32 [B] at the address lens."""
-    _v_encode_body(v, v8, v_mean, gmax, S, H, VP, NB, nunits, lens if LENS else None)

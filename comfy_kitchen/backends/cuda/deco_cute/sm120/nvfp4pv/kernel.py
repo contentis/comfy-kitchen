@@ -4,33 +4,7 @@
 
 # O is the output accumulator and l the row sum of P.
 # ruff: noqa: E741
-"""NVFP4 QK + NVFP4 PV attention for sm_120a (RTX PRO 6000), built on the warp-level MMAs (mma.sync).
-
-One CTA per work unit (128 query rows of one (batch, head)) runs the whole key sequence, a tile of 128 keys at a time:
-    * QK: S = Q' K'^T over the 192 channels of Q' and K' on the block-scaled NVFP4 MMA (kind::mxf4nvf4, m16n8k64).
-    * Softmax (softmax.py): log2 units, lazy rescale at T = 4, I-ExpCast, NVFP4 P coded against its decoded scales.
-    * PV: O += P V' on the same MMA, with V' = V minus its 16-key means in V's own 128 channels (key-contiguous E2M1
-      codes, UE4M3 scales per channel and 16 keys).
-    * Means: the 16-key block sums of the unquantized P times v_mean on BF16 MMAs (m16n8k16, one k per block of a
-      tile pair). o = (P V' + means) * v4_scale / (row sum).
-Schedule:
-    * Eight query warps of 16 rows keep Q', P, the scores and O in registers. The warps w and w + 4 form a pair and
-      alternate their MMA bursts [QK(kt), PV(kt - 1), means] under a turn barrier, so that each warp runs its softmax
-      while its partner issues MMAs.
-    * The key tiles come from the packed images written by the V and Q/K passes through a ring of NST = 4 shared-memory stages (K' and
-      V' codes and scales) and two means slots (one per tile pair), filled by TMA bulk copies.
-    * A full mbarrier per stage signals the landing, and an empty mbarrier with a release counter lets the last warp
-      that leaves a stage refill it, so no warp waits for the others. The tile loop is unrolled over the four stages
-      (static stage addresses, one phase toggle of the barriers per cycle).
-    * An unpaired last tile shares its means slot with the pair that ends three tiles before it: its means copy is
-      deferred until the last reader of that pair has left, and completes the same full-barrier phase as its codes.
-Variants:
-    * S, H and the split plan are run-time arguments: thread 0 writes the valid keys and the key range of the CTA into
-      words of shared memory, which the tile ring, the mask and the epilogue read where they need them.
-    * The last tile of the keys is masked past them.
-    * The last units % nsm units (query tile, head, batch) of the grid (nsm: the SM count) run as two CTAs over half
-      of the keys each; the half that finishes second merges them in key order (split_plan, epilogue_partial).
-"""
+"""NVFP4 QK + NVFP4 PV attention for sm_120a (RTX PRO 6000), built on the warp-level MMAs (mma.sync)."""
 
 import math
 
@@ -39,15 +13,15 @@ import cutlass.cute as cute
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32
 
 from ...common.expmath import bf16x2, f2u, subnormal_scale, u2f
-from ...common.mem import gptr, load_invariant, load_vector, mbar_wait, sptr, store_vector, valid_len
+from ...common.mem import gptr, load_invariant, load_vector, mbar_wait, sptr, store_vector
 from types import SimpleNamespace as State
-from ..ptx.nvfp4pv import (
+from ..ptx import (
     atom_add_shared_u32_elect,
     barrier_turn,
     bulk_complete,
     ld_global_nc_b32_pred,
 )
-from ..ptx.shared import ldsm_b16_x4, ldsm_b16_x4_trans, mma_bf16, mma_nvf4
+from ..ptx import ldsm_b16_x4, ldsm_b16_x4_trans, mma_bf16, mma_nvf4
 from ..geometry import IMG_NOVM, SK_OFF, SKSF_OFF, STAGE, SV_OFF, SVM_OFF, SVSF_OFF
 from ...constants import key_tiles
 from .softmax import softmax_phase
@@ -73,7 +47,6 @@ SMEM_BYTES = BAR_OFF + 128
 assert SMEM_BYTES <= 99 * 1024
 
 
-# ------------------------------------------------------------------------------------------------ tile ring
 def cta_word(st, off):
     """A word of the CTA (CNT_VALID, CNT_FIRST, CNT_END), read where it is used from shared memory (thread 0 writes
     the words before the first CTA barrier)."""
@@ -158,11 +131,8 @@ def release_tile(st, kt, stage, phase):
                 _copy_tail_means(st, s, ph, end - 1)
 
 
-# ------------------------------------------------------------------------------------------------ MMA bursts
 @cute.jit
 def qk_phase(st, masked: cutlass.Constexpr, pre):
-    """S = Q' K'^T of the tile at pre["sbq"] (its first B fragments preloaded in pre["bq"]); masked: the keys from the
-    run-time count st.mask[0] on are masked."""
     sb = pre["sbq"]
     # The K' scale words are loaded after the turn barrier.
     ksw = [load_vector(sptr(Int32, sb + st.ksf_lane + 512 * a, 16), 4) for a in range(3)]
@@ -191,8 +161,6 @@ def qk_phase(st, masked: cutlass.Constexpr, pre):
 
 # straight-line emitters (plain Python: unrolled at trace time)
 def emit_pv_kstep(st, sb, Pold, vsw, s_, pre_b=None):
-    """O += P(k-step s_) V'(k-step s_), block-scaled FP4, 16 channel tiles (the first B fragments preloaded when
-    pre_b is given)."""
     O = st.O
     pa = [Pold[4 * s_ + i] for i in range(4)]
     psf = Pold[8 + s_]
@@ -216,8 +184,6 @@ def emit_pv_kstep(st, sb, Pold, vsw, s_, pre_b=None):
 
 
 def emit_means(st, mb, lo, hi):
-    """O += block sums of the tile pair x v_mean (bf16 m16n8k16: k 0..7 the even tile's blocks in k order, k 8..15
-    the odd tile's)."""
     O = st.O
     a = [lo[0], lo[1], hi[0], hi[1]]
     for jp in range(8):
@@ -301,8 +267,6 @@ def iter_step(st, kt, masked: cutlass.Constexpr, cur_odd: cutlass.Constexpr, sta
 
 
 def tile_mask(st, kt):
-    """The mask of tile kt (st.mask, read by qk_phase and softmax_phase): its valid keys and the floor of its block
-    maxima, those of a tile with keys past the sequence for the last tile of the keys."""
     nv = cta_word(st, CNT_VALID)
     last = kt == (nv - 1) >> 7
     st.mask = (
@@ -331,7 +295,6 @@ def first_iteration(st, k0, n):
 
 @cute.jit
 def cycles(st, k0, ncycles):
-    """Run ncycles cycles of four unmasked iterations from k0 + 1 (an odd tile first), in the stages 1, 2, 3, 0."""
     phase = Int32(0)
     for mp in cutlass.range(ncycles, unroll=1):
         kt = k0 + 1 + 4 * mp
@@ -344,8 +307,6 @@ def cycles(st, k0, ncycles):
 
 @cute.jit
 def iter_step_tail(st, kt, k0):
-    """iter_step for one of the last iterations of a range from k0, whose stage, parity and mask are known at run
-    time."""
     stage = kt & 3
     phase = ((kt - k0) >> 2) & 1
     st.odd = kt & 1
@@ -355,8 +316,6 @@ def iter_step_tail(st, kt, k0):
 
 @cute.jit
 def last_burst(st, stage):
-    """The last burst of a range (last tile, of parity st.odd, in the stage before `stage`): PV, means; warp w + 4
-    hands no turn over."""
     pre1 = preload(st, False, True, stage)
     cute.arch.barrier(barrier_id=st.turn_wait, number_of_threads=64)
     burst(st, False, False, True, "last", pre1)
@@ -365,10 +324,6 @@ def last_burst(st, stage):
 
 @cute.jit
 def run_range(st):
-    """Run the key tiles of the CTA, from its first tile (a multiple of 4) to its end tile. Iteration kt runs the burst
-    [QK(kt), PV(kt - 1) (+ means of the pair kt - 2, kt - 1 for an odd kt - 1)] in its turn (warp w of a pair first),
-    then the softmax of kt. The up to four iterations after the cycles take their stage at run time; the last tile of
-    the keys is masked from its valid keys."""
     k0 = cta_word(st, CNT_FIRST)
     n = cta_word(st, CNT_END) - k0
     first_iteration(st, k0, n)
@@ -381,7 +336,6 @@ def run_range(st):
     last_burst(st, kend & 3)
 
 
-# ------------------------------------------------------------------------------------------------ attention kernel
 @cute.kernel
 def attn_kernel(
     q_ptr: cute.Pointer,
@@ -396,13 +350,7 @@ def attn_kernel(
     NFULL: Int32,
     RSPLIT: Int32,
     KMID: Int32,
-    lens_ptr,
 ):
-    """One work unit per CTA, NTHREADS threads: thread (warp, g, t) holds the query rows 16 warp + g and + 8 of the
-    unit's tile, as the warp-level MMAs lay out their fragments. NFULL, RSPLIT, KMID: split_plan of the grid; ws_ptr:
-    the split units' partials and arrival counters. lens_ptr: None, or the valid prefix lengths: the keys of the
-    unit's batch element then end at its length (the tiles after the one that holds it are not run), and the query
-    rows from there on are zero in o."""
     nT = key_tiles(S)
 
     tidx, _, _ = cute.arch.thread_idx()
@@ -437,7 +385,7 @@ def attn_kernel(
         cute.arch.mbarrier_init_fence()
         # the words of the CTA: the keys end at the valid length; a split unit whose keys end in its first half runs
         # in its first CTA alone
-        nv = valid_len(None if cutlass.const_expr(lens_ptr is None) else lens_ptr.toint(), bb, S)
+        nv = S
         vt = key_tiles(nv)
         cute.arch.store(sptr(Int32, cnt + CNT_VALID), nv)
         cute.arch.store(
@@ -449,7 +397,6 @@ def attn_kernel(
         )
     cute.arch.sync_threads()
 
-    # ---------------------------------------------------------------- per-thread fragment addressing
     m4 = lane >> 3
     r8 = lane & 7
     # ldmatrix.x4 over a pair of 8-row blocks of two 16-byte chunk arrays: matrix m -> (block m >> 1, array m & 1)
@@ -464,7 +411,6 @@ def attn_kernel(
     vm_mh = m4 >> 1
     vm_lane = ((m4 & 1) * 8 + vm_pb) * 256
 
-    # ---------------------------------------------------------------- Q' fragments and scales (registers)
     row_g = qt * 128 + warp * 16 + g
     row_g8 = row_g + 8
     qa = []
@@ -499,7 +445,6 @@ def attn_kernel(
     M = subnormal_scale(c)
     ninf = Float32(-math.inf)
 
-    # ---------------------------------------------------------------- accumulators and softmax state (registers)
     # O: 16 channel tiles x 4 accumulators; per row (g, g + 8) the anchor, the row sum and the raw threshold of an
     # anchor move; the warp's fold-safety flag; Pst: the P of the last tile (8 code words, 2 scale words, the means
     # operand of an odd tile); Mlo: the means operand of the even tile of a pair
@@ -566,7 +511,6 @@ def attn_kernel(
         safe=safe,
     )
 
-    # A CTA with keys runs them; with lengths only a unit with a valid query row, any other unit stores zeros.
     if (qt * 128 < cta_word(st, CNT_VALID)) & (cta_word(st, CNT_FIRST) < cta_word(st, CNT_END)):
         run_range(st)
         # all keys of the unit, or one half of a split unit (part 1: the tiles below KMID, part 2: the others)
@@ -584,9 +528,7 @@ def attn_kernel(
                     cute.arch.store(gptr(Uint32, ob + 16 * jc), Uint32(0))
 
 
-# ------------------------------------------------------------------------------------------------ epilogues
 def row_sum(st, rr):
-    """Return the row sum of the thread's row rr (0: row g, 1: row g + 8) over the four lanes of the row."""
     l = st.lsum[rr]
     l = l + cute.arch.shuffle_sync_bfly(l, offset=1)
     return l + cute.arch.shuffle_sync_bfly(l, offset=2)
@@ -594,7 +536,6 @@ def row_sum(st, rr):
 
 @cute.jit
 def store_o(st, word):
-    """Store the thread's 16 words word(rr, jc) of each of its two rows of o, zeros for a row from the valid keys on."""
     rows = [st.row_g, st.row_g8]
     nv = cta_word(st, CNT_VALID)
     for rr in cutlass.range_constexpr(2):
@@ -607,7 +548,6 @@ def store_o(st, word):
 
 @cute.jit
 def epilogue_final(st):
-    """o = O * v4_scale / l, l the row sum over the four lanes of the row."""
     O = st.O
     inv = [st.vscale * cute.arch.rcp_approx(row_sum(st, rr)) for rr in range(2)]
     store_o(
@@ -616,7 +556,6 @@ def epilogue_final(st):
 
 
 def _merged_word(O, w, is_part1, f1, f2, inv, rr, jc):
-    """The word jc of row rr of o from both halves of a split unit: O of this half and w of the other, part 1 first."""
     x = []
     for e in range(2):
         p = O[4 * jc + 2 * rr + e]
@@ -633,8 +572,6 @@ def _merged_word(O, w, is_part1, f1, f2, inv, rr, jc):
 
 @cute.jit
 def epilogue_partial(st, slot, part):
-    """One key half of a split unit: write O, l and the anchors (per thread) to its record; the half that finishes
-    second (a device-scope counter per unit) merges both halves, in key order, to the new common anchor and stores o."""
     O = st.O
     anchor = st.anchor
     ls = [row_sum(st, rr) for rr in range(2)]

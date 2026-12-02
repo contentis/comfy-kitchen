@@ -1,29 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Compensation basis of the DeCo preparation: the clear launch and the eigensolver launch.
-
-* The clear launch (one CTA) zeroes the per-call words of gmax, in which the later launches accumulate their maxima.
-* The eigensolver launch (one 288-thread CTA per (batch, head)) accumulates the Gram matrices of the sampled q and k
-  rows (the tokens of the argument rows, in 256-row chunks) with tcgen05 MMAs and normalizes each by its trace.
-* It writes the eigenvectors V of the `rank` largest eigenvalues (32 or 64) of Gq0 / tr + Gk0 / tr of the unrotated
-  tokens as U^T: the shared basis of the 2 x rank compensation channels of Q' and K'.
-* U = Hd^T V / sqrt(128): G = Hd^T G0 Hd / 128 has the eigenvectors Hd^T V / sqrt(128) when G0 has V (Hd Hd^T = 128 I).
-* The eigensolver CTA (_eig_body) has eight row warps and a pivot warp: the Householder tridiagonalization of the whole
-  matrix, then, for the RANK largest eigenvalues with 256 / RANK threads each, the Sturm multisection, the eigenvectors
-  by twisted factorization, the cluster repair of nearly repeated eigenvalues and the back-transform.
-
-Per-call words of gmax (float32, cleared by the clear launch):
-    0..2, 3..5  maxima of the three scale groups of Q' and of K' (head channels, first and second compensation half)
-    6           maximum of |V - mean| of the V scan (7 is not used)
-"""
+"""Compensation basis of the DeCo preparation: the clear launch and the eigensolver launch."""
 
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
 from cutlass import Float32, Int32, Int64, Uint32
 
-from ...common.dsl import Tcgen05Fence, tcgen05_fence
+from cutlass.experimental.primitives import Tcgen05Fence, tcgen05_fence
 from ...common.expmath import RN, f2u, hash01, rcp_or_zero, u2f, warp_sum
 from ...common.mem import (
     cp_async16,
@@ -33,12 +18,11 @@ from ...common.mem import (
     mbar_wait,
     sptr,
     store_vector,
-    valid_len,
 )
 from types import SimpleNamespace as State
 from ...constants import INV_SQRT_HEAD_DIM
 from ..ptx import idesc_bf16, smem_desc_mn_sw128
-from ..tmem import ld_tmem_f32_x32_wait, tc_commit, tc_mma
+from ..ptx import ld_tmem_f32_x32_wait, tc_commit, tc_mma
 
 EIG_THREADS = 288  # eigensolver CTA: eight row warps and the pivot warp
 # Per-call words of gmax (module docstring): count; first Q' and K' maximum, V maximum
@@ -46,20 +30,12 @@ GMAX_WORDS = 8
 GMAX_Q, GMAX_K, GMAX_V = 0, 3, 6
 
 
-# ---------------------------------------------------------------- clear launch
-
-
 @cute.kernel
 def clear_kernel(gmax: cute.Tensor):
-    """Zero the per-call words of gmax, by one warp. The launch is the programmatic primary of the eigensolver launch,
-    which it releases at once: that launch waits for this grid."""
     tidx, _, _ = cute.arch.thread_idx()
     if tidx < GMAX_WORDS:
         cute.arch.store(gptr(Uint32, Int64(gmax.iterator.toint()) + Int64(tidx * 4)), Uint32(0))
     cute.arch.griddepcontrol_launch_dependents()
-
-
-# ---------------------------------------------------------------- Gram matrices
 
 
 @cute.jit
@@ -75,17 +51,7 @@ def _gram(
     KP: Int32,
     NQK: Int32,
     NCQ: Int32,
-    lens,
 ):
-    """Stage in VH the sum of the trace-normalized Gram matrices of the sampled q and k rows of bh, 256 rows per chunk.
-
-    * QP, KP: the bytes between consecutive tokens of q and of k (256 H for a contiguous tensor).
-
-    * All 288 threads participate (eight warps stage, four read TMEM rows); the step's last barrier publishes VH.
-    * lens: None, or (the global address of the valid prefix lengths, rows per sample, mapped rows). With rows per
-      sample rows is [B, NQK] and the batch element uses its own row; a row r of a batch element of n valid tokens
-      stands for token floor(r n / S) with mapped rows and for token min(r, n - 1) otherwise (token 0 when n is 0).
-    """
     sRed = st.sRed
     if st.tidx == 0:
         cute.arch.mbarrier_init(sptr(Int64, st.mbar), 1)
@@ -108,33 +74,17 @@ def _gram(
             mbar_wait(st.mbar, (ch - 1) & 1)
         if st.tidx < 256:
             sample = cutlass.min(ch * 256 + st.tidx, NQK - 1)
-            if cutlass.const_expr(lens is None):
-                r = Int32(load_invariant(Uint32, rowsb + Int64(sample) * Int64(4)))
-                tok_bits = Uint32(cutlass.max(cutlass.min(r, S - 1), Int32(0)))
-            else:
-                # with lengths: the row of the batch element, mapped into its valid prefix or kept below its end
-                if cutlass.const_expr(lens[1]):
-                    sample = batch * NQK + sample
-                r = Int32(load_invariant(Uint32, rowsb + Int64(sample) * Int64(4)))
-                n = valid_len(lens[0], batch, S)
-                if cutlass.const_expr(lens[2]):
-                    tok = Int32((Int64(r) * Int64(n)) // Int64(S))
-                else:
-                    tok = cutlass.max(cutlass.min(r, n - 1), Int32(0))
-                tok_bits = Uint32(tok)
+            r = Int32(load_invariant(Uint32, rowsb + Int64(sample) * Int64(4)))
+            tok_bits = Uint32(cutlass.max(cutlass.min(r, S - 1), Int32(0)))
             cute.arch.store(sptr(Uint32, st.rbb + st.tidx * 4), tok_bits)
         cute.arch.sync_threads()
         if st.tidx < 256:
-            # a batch element without valid tokens copies zeros: its rows stand for no token
-            alive = Int32(1)
-            if cutlass.const_expr(lens is not None):
-                alive = Int32(valid_len(lens[0], batch, S) > 0)
             for j in cutlass.range_constexpr(16):
                 it = st.tidx + 256 * j
                 tt = it >> 4
                 cc = it & 15
                 tok = Int32(cute.arch.load(sptr(Uint32, st.rbb + tt * 4), Uint32))
-                nb = Int32(16) * Int32((ch * 256 + tt) < NQK) * alive
+                nb = Int32(16) * Int32((ch * 256 + tt) < NQK)
                 row = Int64(batch) * Int64(S) + Int64(tok)
                 off = Int64(head * 256 + cc * 16)
                 dst = (
@@ -201,8 +151,6 @@ def _gram(
             cute.make_ptr(Float32, tm, cute.AddressSpace.tmem, assumed_align=16), 256
         )
 
-
-# ---------------------------------------------------------------- eigensolver
 
 _ZS = 130  # row stride (floats) of the padded L / z buffer (zbb); the D- buffer has rows of 128
 
@@ -289,11 +237,7 @@ def _eig_state(tidx, RANK):
     )
 
 
-# ---------------------------------------------------------------- eigensolver: Householder tridiagonalization
-
-
 def _sel4(e, x):
-    """Return x[e] for a runtime e in 0..3."""
     return Float32(
         cutlass.select_(
             e == 0,
@@ -304,8 +248,6 @@ def _sel4(e, x):
 
 
 def _pivot(st, kr, x):
-    """Pivot warp: reflector kr from row kr (x = elements 4 lane .. 4 lane + 3 of row kr of A^(kr)): v (support > kr)
-    goes to VH[kr]; returns tau, d_kr = x[kr] and e_kr (alpha)."""
     j0 = st.lane * 4
     sg = Float32(0.0)
     for e in range(4):
@@ -557,7 +499,6 @@ def _next_reflector(st, ksum, k):
 
 @cute.jit
 def _store_last_diagonal(st, pair):
-    """Thread 255, after the last step: d_127 = A[127][127] from its registers and e_127 = 0."""
     sD, sE = st.sD, st.sE
     if st.tidx == 255:
         sD[127] = pair.a1[31]
@@ -576,11 +517,7 @@ def _square_offdiagonal(st):
         sE2n[st.tidx] = -cute.arch.fmax(evp * evp, Float32(1e-15))
 
 
-# ---------------------------------------------------------------- eigensolver: eigenvalues
-
-
 def _sturm_rounds(tpe):
-    """Return the rounds of multisection (2 tpe + 1 sections each) that refine an interval 17^3 times or more."""
     rounds = 1
     while (2 * tpe + 1) ** rounds < 17**3:
         rounds += 1
@@ -588,7 +525,6 @@ def _sturm_rounds(tpe):
 
 
 def _pow2_inv_scale(a, b):
-    """Return 2^(126 - e), e the larger biased exponent of the f32 a and b: it brings max(|a|, |b|) to [0.5, 1)."""
     e = cutlass.max(f2u(a) & Uint32(0x7F800000), f2u(b) & Uint32(0x7F800000))
     return u2f(Uint32(0x7E800000) - e)
 
@@ -663,9 +599,6 @@ def _gershgorin(st):
 
 @cute.jit
 def _search_threads(st, glo, ghi):
-    """The search of a thread: tpe threads per eigenvalue (slot t / tpe, eigenvalue index m_idx = 128 - RANK + slot,
-    sub the thread within the slot) and the 513-point grid glo + stp0 i over the Gershgorin interval. Each round cuts
-    an interval into 2 tpe + 1 sections, and the rounds together refine an interval of the grid 17^3 times or more."""
     slot = st.tidx // st.tpe
     m_idx = (128 - st.RANK) + slot
     sub = st.tidx % Int32(st.tpe)
@@ -675,7 +608,6 @@ def _search_threads(st, glo, ghi):
 
 @cute.jit
 def _grid_counts(st, search):
-    """Threads < 256: the Sturm counts at the inner grid points 2 t + 1 and 2 t + 2 -> cnt[2 t], cnt[2 t + 1]."""
     if st.tidx < 256:
         gx0 = search.glo + search.stp0 * Float32(st.tidx * 2 + 1)
         gx1 = search.glo + search.stp0 * Float32(st.tidx * 2 + 2)
@@ -732,14 +664,8 @@ def _refine_eigenvalues(st, search):
             sLam[search.slot] = lam
 
 
-# ---------------------------------------------------------------- eigensolver: eigenvectors of T
-
-
 @cute.jit
 def _twist_sides(st):
-    """The twisted factorization of a thread: the two sides of an eigenvalue sit in different warps (side =
-    tidx / RANK, slot tslot, active below 2 RANK): side 0 runs the backward (D-) sweep, side 1 the forward (L) sweep;
-    the twist index and the norm are combined through shared memory."""
     nslot = Int32(st.RANK)
     side = st.tidx // nslot
     tslot = st.tidx - side * nslot
@@ -876,20 +802,14 @@ def _normalize_halves(st, twist):
             sZ[ii, tslot] = sZ[ii, tslot] * inv
 
 
-# ---------------------------------------------------------------- eigensolver: eigencluster repair
-
-
 @cute.jit
 def _degen_pivot_floor(value: Float32, floor: Float32) -> Float32:
-    """Floor |value| at floor; the pivot sign is preserved in the indefinite shifted tridiagonal solve."""
     safe = Float32(cutlass.select_(value < Float32(0.0), -floor, floor))
     return Float32(cutlass.select_(cute.math.abs(value) < floor, safe, value))
 
 
 @cute.jit
 def _degen_filter(st, slot: Int32, shift: Float32, pmin: Float32):
-    """Run one independent shifted LDL/Thomas solve on column `slot` of z and normalize it. Each thread owns one
-    column of both scratch matrices; no inter-thread synchronization is needed."""
     sZ, sDm = st.sZ, st.sDm
     dp = _degen_pivot_floor(st.sD[0] - shift, pmin)
     rhs = sZ[0, slot]
@@ -1122,9 +1042,6 @@ def _cluster_repair(st, span: Float32):
             _orthogonalize_replaced(st)
 
 
-# ---------------------------------------------------------------- eigensolver: back-transform and U
-
-
 @cute.jit
 def _stage_hadamard_f32(st, hadamard: cute.Tensor):
     """Every thread: Hd (BF16, 2048 16-byte chunks) as FP32 into the D- buffer, which is free after the cluster
@@ -1156,7 +1073,6 @@ def _stage_hadamard_f32(st, hadamard: cute.Tensor):
 
 @cute.jit
 def _reflector_pair_products(st):
-    """One warp per reflector pair (2 j + 1, 2 j): c_j = v_{2j} . v_{2j+1} -> cnt[j] as FP32."""
     for jp in cutlass.range(st.warp, 63, EIG_THREADS // 32):
         x4 = load_vector(sptr(Uint32, st.vhb + (2 * jp) * 512 + st.lane * 16, 16), 4)
         y4 = load_vector(sptr(Uint32, st.vhb + (2 * jp + 1) * 512 + st.lane * 16, 16), 4)
@@ -1170,9 +1086,6 @@ def _reflector_pair_products(st):
 
 @cute.jit
 def _apply_reflector_pair(st, vec, jp, mo: cutlass.Constexpr):
-    """A thread of the back-transform, reflector pair jp of segment mo: z <- H_{2jp} H_{2jp+1} z on its rows of the
-    row groups >= mo, both reflectors in one pass over the rows (vec: the thread's registers and its place qt among
-    the tpe threads of its vector)."""
     z, vs0, vs1, qt = vec.z, vec.vs0, vec.vs1, vec.qt
     tpe, ng = st.tpe, st.ng
     tq1 = st.sTau[2 * jp + 1]
@@ -1285,22 +1198,21 @@ def _write_basis(st, uT: cute.Tensor, bh: Int32):
                 store_vector(gptr(Uint32, dst, 16), words)
 
 
-# ---------------------------------------------------------------- eigensolver launch: the CTA body
-
-
-@cute.jit
-def _eig_body(qtens, ktens, rows, hadamard, uT, S, H, QP, KP, NQK, NCQ, RANK, lens):
-    """Solve one eigenproblem per CTA: CTA bh writes the Q/K basis U of (batch, head) bh, U^T [B, H, RANK, 128].
-
-    * The launch is a programmatic dependent of the clear launch and releases its own dependent at once: the V pass
-      launched beside it touches only the original V, its own outputs and its words of gmax.
-    * The body is the schedule of the CTA: each step runs on the threads its docstring names; each sync_threads is the
-      CTA barrier that publishes what the steps since the barrier before it wrote to shared memory (_gram and
-      _cluster_repair have barriers of their own, the last of which publishes their result).
-    * st is the state that every step shares; pair, search and twist hold the registers and coordinates of the thread
-      in one phase, built where that phase begins. lens: None, or the lengths argument of _gram.
-    """
-    # the preceding launch on this stream clears the per-call words that the launches after this one read
+@cute.kernel
+def eig_kernel(
+    qtens: cute.Tensor,
+    ktens: cute.Tensor,
+    rows: cute.Tensor,
+    hadamard: cute.Tensor,
+    uT: cute.Tensor,
+    S: Int32,
+    H: Int32,
+    QP: Int32,
+    KP: Int32,
+    NQK: Int32,
+    NCQ: Int32,
+    RANK: cutlass.Constexpr,
+):
     cute.arch.griddepcontrol_wait()
     tidx, _, _ = cute.arch.thread_idx()
     bh, _, _ = cute.arch.block_idx()
@@ -1308,7 +1220,7 @@ def _eig_body(qtens, ktens, rows, hadamard, uT, S, H, QP, KP, NQK, NCQ, RANK, le
     st = _eig_state(tidx, RANK)
     # dm and zb hold the aligned Gram operand images until the MMAs complete. The normalized matrix is then staged in
     # VH, whose first reflector is written only after all paired-row math threads have loaded their register tiles.
-    _gram(st, qtens, ktens, rows, bh, S, H, QP, KP, NQK, NCQ, lens)
+    _gram(st, qtens, ktens, rows, bh, S, H, QP, KP, NQK, NCQ)
 
     # Householder tridiagonalization: the reflectors in VH, tau, and the tridiagonal matrix (d, e)
     pair = _load_row_pairs(st)
@@ -1358,27 +1270,3 @@ def _eig_body(qtens, ktens, rows, hadamard, uT, S, H, QP, KP, NQK, NCQ, RANK, le
     _back_transform(st)
     cute.arch.sync_threads()
     _write_basis(st, uT, bh)
-
-
-@cute.kernel
-def eig_kernel(
-    qtens: cute.Tensor,
-    ktens: cute.Tensor,
-    rows: cute.Tensor,
-    hadamard: cute.Tensor,
-    uT: cute.Tensor,
-    S: Int32,
-    H: Int32,
-    QP: Int32,
-    KP: Int32,
-    NQK: Int32,
-    NCQ: Int32,
-    lens: Int64,
-    RANK: cutlass.Constexpr,
-    LENS: cutlass.Constexpr,
-):
-    """Run the eigensolver CTA (_eig_body). LENS: None for a call whose batch elements are all full (lens is not read);
-    else (rows per sample, mapped rows) for valid prefix lengths, int32 [B] at the address lens: rows is [B, NQK] or
-    [NQK], and with mapped rows _gram maps them from the padded sequence into each valid prefix."""
-    lens_arg = (lens, LENS[0], LENS[1]) if LENS else None
-    _eig_body(qtens, ktens, rows, hadamard, uT, S, H, QP, KP, NQK, NCQ, RANK, lens_arg)

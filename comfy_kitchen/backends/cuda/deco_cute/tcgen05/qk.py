@@ -2,18 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Modified by Comfy Kitchen.
 
-"""The QK of the attention kernel: S = Q' K'^T over the QK channels of NVFP4, both operands staged in shared memory.
-
-Operands:
-    * Q' and K': rows of 256 E2M1 codes (128 bytes), the 128 rotated head channels and then the 2 x rank compensation
-      channels; 192 codes are used at rank 32 and all 256 at rank 64. One UE4M3 scale factor per 16 channels.
-    * The scale factors are read as the preparation wrote them: its power-of-two score scale in log2 units is the
-      softmax multiplier itself, so no per-call pass touches them.
-Classes, one per MMA width of the compile target (the operand layouts, the TMA atoms of Q', K' and their scale
-factors, the load warp's copies and the MMA warp's scale-factor staging SMEM -> TMEM and QK issue):
-    sm_103a  QkK96    two K = 96 MMAs
-    sm_100a  QkK64    three K = 64 MMAs
-"""
+"""The QK of the attention kernel: S = Q' K'^T over the QK channels of NVFP4, both operands staged in shared memory."""
 
 import cutlass
 import cutlass.cute as cute
@@ -24,7 +13,7 @@ from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.nvgpu.common import OperandMajorMode
 
 from .. import target
-from ..common.dsl import CTAGroup, Tcgen05CpShape, make_tmem_ptr, tcgen05_cp
+from cutlass.experimental.primitives import CTAGroup, Tcgen05CpShape, make_tmem_ptr, tcgen05_cp
 from ..constants import QK_ROW_BYTES, qk_channels, qk_scale_atoms
 from .ptx import smem_desc_sw128
 
@@ -34,7 +23,6 @@ ROW_ELEMS = (
 
 
 def sm103_ab_layout(rows, stages):
-    """Staged Q' / K' tiles of the K = 96 MMA: K-major rows of 128 bytes as eight 16-byte blocks, 128-byte swizzle."""
     return tcgen05.tile_to_mma_shape(
         tcgen05.make_smem_layout_atom(tcgen05.SmemLayoutAtomKind.K_SW128, cutlass.Uint8),
         ((rows, 16), 1, 8, stages),
@@ -43,7 +31,6 @@ def sm103_ab_layout(rows, stages):
 
 
 def s2t_partition(sSF, tSF, sf_dtype, iter_view=False):
-    """Return (tiled copy, source descriptors, destination) of the SMEM -> TMEM copy of the scale factors into tSF."""
     tCsSF_compact = cute.filter_zeros(sSF)
     tCtSF_compact = cute.filter_zeros(tSF)
     copy_view = tCtSF_compact
@@ -66,7 +53,6 @@ def s2t_partition(sSF, tSF, sf_dtype, iter_view=False):
     return tiled, src, dst
 
 
-# -------------------------------------------------------------------------------- The QK component
 class QkK96:
     """The QK of sm_103a: two K = 96 MMAs.
 
@@ -77,7 +63,6 @@ class QkK96:
 
     sf_dtype = cutlass.Float8E4M3FN
     k_smem_dtype = cutlass.Uint8
-    q_tmem = False
     sf_vec_size = 16
     tmem_qsf_offset = 192
 
@@ -91,9 +76,7 @@ class QkK96:
         # instructions), one stage of which covers the 192 channels
         self.layout_tiler = (*mma_tiler, 768)
 
-    # -------------------------------------------------------------------------------- host side
     def global_tensors(self, qk_ptrs, s, h, b):
-        """Q', K' [B, S, H, 256 E2M1] -> (s, d, ((h_r, h), b)) and their scale factors in the sm103 atom layout."""
         q_ptr, k_ptr, q_sf_ptr, k_sf_ptr = qk_ptrs
         d = self.channels
         h_r = 1
@@ -115,7 +98,6 @@ class QkK96:
         return q, k, q_sf, k_sf
 
     def make_tiled_mma(self, cta_group):
-        """Return the SM103 widened-K NVFP4 QK MMA (K = 96)."""
         return sm100_utils.sm103_make_blockscaled_trivial_tiled_mma(
             self.sf_dtype,
             self.sf_vec_size,
@@ -125,7 +107,6 @@ class QkK96:
 
     @staticmethod
     def adapt_sm103_ab_stage_for_tma(composed_layout):
-        """Coalesce one SM103 128-byte AB stage to the 2-D TMA box view."""
         layout = composed_layout.outer
         part1 = cute.coalesce(cute.append(layout[0][0], layout[1]))
         part2 = cute.coalesce(cute.append(layout[0][1], layout[2]))
@@ -137,13 +118,11 @@ class QkK96:
 
     @staticmethod
     def adapt_sm103_sf_stage_for_tma(layout):
-        """Coalesce one SM103 SF stage to the 2-D TMA box view."""
         part1 = cute.coalesce(cute.append(layout[0][0], layout[1]))
         part2 = cute.coalesce(cute.append(layout[0][1], layout[2]))
         return cute.append(cute.group_modes(part1, 0, cute.rank(part1)), part2)
 
     def smem_layouts(self, tiled_mma, q_stage, kv_stage):
-        """Return the staged Q layout (sm103_ab_layout), one K stage and the (staged Q-SF, staged K-SF) layouts."""
         q_smem_layout_staged = sm103_ab_layout(self.mma_tiler_mnk[0], q_stage)
         k_smem_layout_staged = sm103_ab_layout(self.mma_tiler_mnk[1], kv_stage)
         q_sf_smem_layout_staged = blockscaled_utils.sm103_make_smem_layout_sfa(
@@ -182,8 +161,6 @@ class QkK96:
         h,
         b,
     ):
-        """Return (TMA atoms and tensors of Q', K' and their scale factors, bytes of a Q tile, bytes of a K tile); K'
-        and K-SF are multicast along the cluster."""
         q, k, q_sf, k_sf = tensors
         q_sf_smem_layout_staged, k_sf_smem_layout_staged = sf_layouts
         h_r = 1
@@ -252,7 +229,6 @@ class QkK96:
         return atoms, q_copy_size + q_sf_copy_size, k_copy_size + k_sf_copy_size
 
     def storage_fields(self, q_smem_layout_staged, sK_cosize, sf_layouts, align):
-        """Return the shared-memory fields of the QK operands, in the order they follow the O staging tiles."""
         q_sf_smem_layout_staged, k_sf_smem_layout_staged = sf_layouts
         MemRange, Align = cute.struct.MemRange, cute.struct.Align
         return dict(
@@ -262,9 +238,7 @@ class QkK96:
             sKSF=Align[MemRange[self.sf_dtype, cute.cosize(k_sf_smem_layout_staged)], align],
         )
 
-    # -------------------------------------------------------------------------------- kernel: all warps
     def smem_tensors(self, storage, q_smem_layout_staged, k_smem_layout_staged, sf_layouts):
-        """Return (sQ, sK, (sQSF, sKSF)): the staged Q tiles and the K ring of the CTA's shared memory."""
         q_sf_smem_layout_staged, k_sf_smem_layout_staged = sf_layouts
         sQ = storage.sQ.get_tensor(q_smem_layout_staged.outer, swizzle=q_smem_layout_staged.inner)
         sQSF = storage.sQSF.get_tensor(q_sf_smem_layout_staged)
@@ -272,7 +246,6 @@ class QkK96:
         sKSF = storage.sKSF.get_tensor(k_sf_smem_layout_staged)
         return sQ, sK, (sQSF, sKSF)
 
-    # -------------------------------------------------------------------------------- kernel: load warp
     def prefetch_descriptors(self, tma_atom_q, q_sf_tma, tma_atom_k, k_sf_tma):
         cute.nvgpu.cpasync.prefetch_descriptor(tma_atom_q)
         cute.nvgpu.cpasync.prefetch_descriptor(q_sf_tma[0])
@@ -295,7 +268,6 @@ class QkK96:
         kv_cta_coord,
         kv_cta_layout,
     ):
-        """TMA partitions of one work tile's head: Q' and Q-SF tiles (local), K' and K-SF tiles (multicast)."""
         tma_atom_q_sf, mQSF_qdl = q_sf_tma
         tma_atom_k_sf, mKSF_kdl = k_sf_tma
         sQSF, sKSF = sf_smem
@@ -369,7 +341,6 @@ class QkK96:
         )
 
     def copy_q(self, partitions, q_coord, q_handle):
-        """Copy Q tile q_coord and its scale factors into the handle's Q stage."""
         tma_atom_q, tQsQ, tQgQ, _, tma_atom_q_sf, tQsQSF, tQgQSF, _, _ = partitions[0]
         cute.copy(
             tma_atom_q,
@@ -385,7 +356,6 @@ class QkK96:
         )
 
     def copy_k(self, partitions, kv_coord, k_handle, kv_mcast_mask):
-        """Copy K tile kv_coord and its scale factors into the handle's ring slot."""
         tma_atom_k, tKsK, tKgK, tma_atom_k_sf, tKsKSF, tKgKSF = partitions[1]
         cute.copy(
             tma_atom_k,
@@ -403,7 +373,6 @@ class QkK96:
         )
 
     def prefetch_q(self, partitions, nb):
-        """Prefetch the Q / Q-SF tiles of the work unit nb = (Q block pair, head, batch)."""
         tma_atom_q, _, _, tQgQ_qdl, tma_atom_q_sf, _, _, tQgQSF_qdl, mQ_qdl = partitions[0]
         n_hb = (nb[1], nb[2])
         tQgQ_n = tQgQ_qdl[None, None, 0, n_hb]
@@ -418,9 +387,7 @@ class QkK96:
         cute.prefetch(tma_atom_q_sf, tQgQSF_n[None, nq0])
         cute.prefetch(tma_atom_q_sf, tQgQSF_n[None, nq0 + 1])
 
-    # -------------------------------------------------------------------------------- kernel: MMA warp
     def mma_setup(self, tiled_mma, tmem_ptr, sQ, sK, sf_smem, sf_layouts):
-        """Return the QK state: Q' / K' byte tensors for descs, the TMEM scale-factor views and their S2T copies."""
         sQSF, sKSF = sf_smem
         q_sf_smem_layout_staged, k_sf_smem_layout_staged = sf_layouts
         q_sf_tmem_layout = blockscaled_utils.make_tmem_layout_sfa(
@@ -457,14 +424,12 @@ class QkK96:
         return tiled_mma, sQ, sK, q_sf, k_sf
 
     def q_operand(self, qk_mma, q_stage):
-        """Return the Q stage's SMEM tile (descriptors are built from it per QK)."""
         return qk_mma[1][None, None, None, q_stage]
 
     def k_operand(self, qk_mma, k_stage):
         return qk_mma[2][None, None, None, k_stage]
 
     def stage_scales(self, qk_mma, q_stage, k_stage=None):
-        """Copy the K-SF of ring slot k_stage (when given), then the Q-SF of Q stage q_stage, into TMEM."""
         q_sf, k_sf = qk_mma[3], qk_mma[4]
         if cutlass.const_expr(k_stage is not None):
             cute.copy(
@@ -475,7 +440,6 @@ class QkK96:
         cute.copy(q_sf[0], q_sf[1][(None, None, None, None, q_stage)], q_sf[2])
 
     def descs(self, sA, sB):
-        """Return the SMEM descriptors of one QK (two K = 96 instructions), built before the S-empty wait."""
         a_next = sA[(None, 0, 0)]
         b_next = sB[(None, 0, 0)]
         descs = []
@@ -495,7 +459,6 @@ class QkK96:
         return descs
 
     def issue_qk(self, qk_mma, j, d, descs, si_handle):
-        """Issue QK_j from prebuilt descriptors and commit its S credit."""
         tiled_mma, _, _, q_sf, k_sf = qk_mma
         sfA, sfB = q_sf[3], k_sf[3]
         qk_tiled_mma = cutlass.new_from_mlir_values(
@@ -738,7 +701,6 @@ class QkK64(QkK96):
         )
 
     def copy_k(self, partitions, kv_coord, k_handle, kv_mcast_mask):
-        """Copy K tile kv_coord (multicast) and this CTA's copy of its scale factors into the handle's ring slot."""
         tma_atom_k, tKsK, tKgK, tma_atom_k_sf, tKsKSF, tKgKSF = partitions[1]
         cute.copy(
             tma_atom_k,
@@ -755,7 +717,6 @@ class QkK64(QkK96):
         )
 
     def mma_setup(self, tiled_mma, tmem_ptr, sQ, sK, sf_smem, sf_layouts):
-        """Return the QK state: Q' / K' fragments over the staged tiles, the scale-factor slots and their S2T copies."""
         sQSF, sKSF = sf_smem
         q_sf_tmem = cute.make_tensor(
             cute.recast_ptr(tmem_ptr + self.tmem_qsf_offset, dtype=self.sf_dtype),
@@ -780,11 +741,9 @@ class QkK64(QkK96):
         return tiled_mma, tiled_mma.make_fragment_A(sQ), tiled_mma.make_fragment_B(sK), q_sf, k_sf
 
     def descs(self, sA, sB):
-        """Return the operand fragments themselves (cute.gemm forms the descriptors per k-block)."""
         return sA, sB
 
     def issue_qk(self, qk_mma, j, d, descs, si_handle, k0=0):
-        """Issue K blocks k0.. of QK_j (the first one overwrites S unless k0 > 0) and commit its S credit."""
         tiled_mma, _, _, q_sf, k_sf = qk_mma[:5]
         sfA, sfB = q_sf[3], k_sf[3]
         sA, sB = descs
@@ -798,7 +757,6 @@ class QkK64(QkK96):
 
 
 def for_target(mma_tiler, rank):
-    """Select the QK tile implementation for the compile target."""
     if target.has_k96_fp4_mma():
         return QkK96(mma_tiler, rank)
     return QkK64(mma_tiler, rank)

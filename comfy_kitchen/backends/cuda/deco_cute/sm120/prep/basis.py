@@ -3,29 +3,19 @@
 
 # l is the elimination multiplier of the inverse iteration.
 # ruff: noqa: E741
-"""Basis launch of the sm_120 preparation: the compensation basis of Q' and K', and the scan of V.
-
-* One CTA per (batch, head) eigenproblem: Gram of the sampled q, k tokens, Householder tridiagonalization, multisection
-  bisection of the top 32 eigenvalues, inverse iteration, MGS, back transform, U^T = (Hd^T V / sqrt(128))^T in BF16.
-* The other CTAs scan V for the range of what the kernel's PV format casts (the maxima that set its tensor scale).
-  When the launch has room for it (FUSED), they scan the tiles a counter hands out and then run the kernel's V pass
-  on the tiles another counter hands out, joined by the eigensolver CTAs as basis_cta describes; the V pass is a
-  launch of its own otherwise.
-* The scan and the pass are those of the kernel package (<kernel package>/v_pass.py), whose basis kernel is basis_cta
-  with them; the helpers both V passes share are here (group16, stage_rows).
-"""
+"""Basis launch of the sm_120 preparation: the compensation basis of Q' and K', and the scan of V."""
 
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int16, Int32, Int64, Uint16, Uint32
 from cutlass.utils import SmemAllocator
 
-from ...common.dsl import MMALayout, ldmatrix, nanosleep
+from cutlass.experimental.primitives import MMALayout, ldmatrix, nanosleep
 from ...common.expmath import bf16_f32, bf16x2, f2u, hash01, u2f, warp_max, warp_sum
-from ...common.mem import cp_async16, gptr, load_invariant, load_vector, sptr, store_vector, valid_len
+from ...common.mem import cp_async16, gptr, load_invariant, load_vector, sptr, store_vector
 from types import SimpleNamespace as State
 from ...constants import INV_SQRT_HEAD_DIM
-from ..ptx.shared import ld_global_nc_b32_hint_pred, ld_shared_f32_v4_pred, mma_bf16
+from ..ptx import ld_global_nc_b32_hint_pred, ld_shared_f32_v4_pred, mma_bf16
 
 EIG_THREADS = 512
 NIT_BIS = 6
@@ -52,13 +42,11 @@ SM_TOTAL = 92160
 
 
 def ldsm_x4_t(addr):
-    """Four 8x8 16-bit matrices by one transposed ldmatrix (matrix m from the row addresses of lanes 8m .. 8m + 7)."""
     words = ldmatrix(sptr(Int16, addr, 16).llvm_ptr, 4, MMALayout.COL)
     return [words[i] for i in range(4)]
 
 
 def pow2_inv_of_max(a, b):
-    """2^-e with 2^e <= max(|a|, |b|) < 2^(e+1) (a power-of-two rescale factor)."""
     m = cute.arch.fmax(cute.math.abs(a), cute.math.abs(b))
     return (Int32(0x7F000000) - (m.bitcast(Int32) & 0x7F800000)).bitcast(Float32)
 
@@ -70,31 +58,17 @@ def _uhh_off(k: Int32) -> Int32:
     return 512 * a - 8 * a * (a - 1) + b * (128 - 4 * a)
 
 
-# ------------------------------------------------------------------------------------------------ eigensolver steps
 # The steps of _eig, in the order it runs them, on its thread state st and its register tensors acc, A, uu, za, zbv.
 # No step contains a CTA barrier: _eig places them between the steps, and a step reads from shared memory what the
 # steps before the last barrier wrote.
 @cute.jit
 def sampled_token(st, sidx):
-    """The token of sample sidx of this batch element, from rows_p. With lengths (st.lens_p is their address) the
-    batch element has st.nv valid tokens: st.rows_mode 0 is the default draw over the padded sequence,
-    whose row r stands for token floor(r nv / S); modes 1 and 2 are the caller's rows, shared by the batch [NQK] or
-    per batch element [B, NQK], taken as given below nv and as the last valid token from nv on."""
-    if cutlass.const_expr(st.lens_p is None):
-        r = Int32(load_invariant(Uint32, st.rows_p + Int64(sidx) * 4))
-        return Uint32(cutlass.max(cutlass.min(r, st.S - 1), Int32(0)))
-    mode = st.rows_mode
-    own = Int64(cutlass.select_(mode == 2, st.b * st.NQK, Int32(0)))
-    r = Int32(load_invariant(Uint32, st.rows_p + (own + Int64(sidx)) * 4))
-    mapped = Int32((Int64(r) * Int64(st.nv)) // Int64(st.S))
-    tok = Int32(cutlass.select_(mode == 0, mapped, cutlass.min(r, st.nv - 1)))
-    return Uint32(cutlass.max(tok, Int32(0)))
+    r = Int32(load_invariant(Uint32, st.rows_p + Int64(sidx) * 4))
+    return Uint32(cutlass.max(cutlass.min(r, st.S - 1), Int32(0)))
 
 
 @cute.jit
 def preload_tokens(st):
-    """Thread tid < NQK copies sampled token index tid from rows_p to SM_IDX2: the first 512 indices, which the Gram
-    copies read from there (those beyond are read from rows_p per copy)."""
     sIdx = st.sIdx
     if st.tid < st.NQK:
         sIdx[st.tid] = sampled_token(st, st.tid)
@@ -102,8 +76,6 @@ def preload_tokens(st):
 
 @cute.jit
 def round_chunk(st, it: cutlass.Constexpr):
-    """A Gram round is 48 sampled rows of q, then 48 of k, as 1536 16-byte chunks of which the thread copies three:
-    (mat, row, chk) of its copy `it`, chunk chk of row `row` (0..47) of q (mat 0) or k (mat 1)."""
     cidx = it * EIG_THREADS + st.tid
     mat = cidx // 768
     rem = cidx - mat * 768
@@ -112,13 +84,11 @@ def round_chunk(st, it: cutlass.Constexpr):
 
 @cute.jit
 def preloaded_token(st, sidx):
-    """The token index of sample sidx from SM_IDX2 (the index clamped to the last sample and to the 512 preloaded)."""
     return Int32(st.sIdx[cutlass.min(cutlass.min(sidx, st.NQK - 1), 511)])
 
 
 @cute.jit
 def chunk_src(st, mat, tok, chk):
-    """Global address of 16-byte chunk chk of the row of token tok of q (mat 0) or k (mat 1) of this (batch, head)."""
     return (
         Int64(cutlass.select_(mat != 0, st.k_p, st.q_p))
         + Int64(tok) * Int64(cutlass.select_(mat != 0, st.KP, st.QP))
@@ -135,9 +105,6 @@ def stage_first_rounds(st):
             mat, sm, chk = round_chunk(st, it)
             sidx = pre * 48 + sm
             ok = Int32(sidx < st.NQK)
-            if cutlass.const_expr(st.lens_p is not None):
-                # a batch element without a valid token copies zeros
-                ok = ok & Int32(st.nv > 0)
             tok = preloaded_token(st, sidx)
             src = chunk_src(st, mat, tok, chk)
             cp_async16(
@@ -186,8 +153,6 @@ def refill(st, buf, rd):
         mat, sm, chk = round_chunk(st, it)
         sidx = (rd + 2) * 48 + sm
         ok = Int32(sidx < st.NQK)
-        if cutlass.const_expr(st.lens_p is not None):
-            ok = ok & Int32(st.nv > 0)
         tok = preloaded_token(st, sidx)
         if sidx >= 512:
             if sidx < st.NQK:
@@ -242,7 +207,6 @@ def normalize_gram(st, acc):
 
 @cute.jit
 def stage_gram_half(st, acc, half: cutlass.Constexpr):
-    """The warps that hold rows 64 half .. 64 half + 63 of G write their entries to SM_WORK as f32 [64][128]."""
     sG = st.sG
     if (st.mi >> 2) == half:
         for n in cutlass.range_constexpr(8):
@@ -269,8 +233,6 @@ def load_rows(st, A, half: cutlass.Constexpr):
 
 @cute.jit
 def row_sums(st, A, k, ko: cutlass.Constexpr):
-    """(|x|^2, x_0, d) of the row of A that the thread holds with the three other threads of the row, from column
-    16 ko: x its entries right of column k, x_0 the entry of column k + 1, d the entry of column k."""
     sg = Float32(0.0)
     x0c = Float32(0.0)
     dc = Float32(0.0)
@@ -297,8 +259,6 @@ def row_sums(st, A, k, ko: cutlass.Constexpr):
 
 @cute.jit
 def write_reflector(st, A, k, ko: cutlass.Constexpr, alpha, uscale):
-    """The four threads of row k: u = (x - alpha e_1) uscale from their entries of the row, to SM_UBUF (columns from
-    16 ko, zeros up to column k) and, from column k & ~3, to the packed place of step k in SM_UHH."""
     start = (k >> 2) << 2
     offk = _uhh_off(k)
     for m in cutlass.range_constexpr(ko, 8):
@@ -407,8 +367,6 @@ def rank2_update(st, A, uu, p, ur, ko: cutlass.Constexpr):
 
 @cute.jit
 def store_last_block(st, A):
-    """The 2 x 2 block the 126 steps leave: the threads of rows 126 and 127 that hold them write d_126 and d_127 to
-    SM_DD and e_126 to SM_EE."""
     sD, sE = st.sD, st.sE
     if st.rr >= 126:
         for m in cutlass.range_constexpr(8):
@@ -505,7 +463,6 @@ def multisect(st, lo0, hi0, span):
 
 @cute.jit
 def publish_eigenvalue(st, lo, hi):
-    """Thread sv 0 of eigenvalue jv writes the middle of its bracket to SM_LAM [jv]."""
     sLam = st.sLam
     if st.sv == 0:
         sLam[st.jv] = (lo + hi) * Float32(0.5)
@@ -513,7 +470,6 @@ def publish_eigenvalue(st, lo, hi):
 
 @cute.jit
 def floored_pivot(piv, pfl):
-    """piv, or pfl with the sign of piv when |piv| < pfl."""
     return Float32(
         cutlass.select_(
             cute.math.abs(piv) < pfl,
@@ -584,8 +540,6 @@ def load_columns(st, za, zbv):
 
 @cute.jit
 def publish_column(st, za, zbv, c, buf):
-    """Column c of the MGS, in the warp that holds it (in za or zbv): normalizes it and writes it to buf, the lane
-    its four rows."""
     if st.warp == (c >> 1):
         odd = c & 1
         cv = [Float32(cutlass.select_(odd != 0, zbv[e], za[e])) for e in range(4)]
@@ -614,9 +568,6 @@ def project_out(st, za, zbv, c, buf):
 
 @cute.jit
 def back_transform(st, za, zbv):
-    """v = H_0 ... H_125 z on the warp's two columns: for k = 125 .. 0, z <- z - u_k (u_k . z), with u_k from its
-    packed place in SM_UHH (complete since the tridiagonalization) by a predicated load: a lane whose rows lie
-    before the packed part takes zeros."""
     for k2 in cutlass.range(126, unroll=1):
         k = 125 - k2
         start = (k >> 2) << 2
@@ -632,7 +583,6 @@ def back_transform(st, za, zbv):
 
 @cute.jit
 def store_columns(st, za, zbv):
-    """Writes the thread's rows of its two eigenvectors back to columns 2 warp and 2 warp + 1 of Z (SM_WORK)."""
     sZ = st.sZ
     for e in cutlass.range_constexpr(4):
         sZ[4 * st.lane + e, 2 * st.warp] = za[e]
@@ -674,7 +624,6 @@ def project_basis(st, ut_p, bh):
         )
 
 
-# ------------------------------------------------------------------------------------------------ eigensolver
 @cute.jit
 def _eig(
     q_p: Int64,
@@ -690,27 +639,10 @@ def _eig(
     NQK: Int32,
     tid: Int32,
     sb: Int32,
-    lens_p,
-    rows_mode,
 ):
-    """Run the eigensolver CTA of (batch, head) bh (thread tid of EIG_THREADS, shared memory at sb with the map SM_*).
-
-    * Result: the compensation basis U^T [32][128] in BF16 at ut_p [bh], from the NQK tokens of q and k that rows_p
-      samples and the Hadamard matrix at had_p.
-    * The body is the sequence of the steps above, by phase. Every CTA barrier of the eigensolver is in this body,
-      with what it publishes, and every thread reaches it: none is under a condition, and the loops around them have
-      the same trip count in all threads.
-    * st gets the coordinates, the region addresses and the typed views of a phase where the phase begins. A view
-      (s...) covers a regular array of one scalar type, for the scalar loads and stores that index it; the 16-byte
-      vector loads and stores, the asynchronous copies, ldmatrix and the predicated loads take the region addresses.
-    * QP, KP: the bytes between consecutive tokens of q and of k.
-    * lens_p, rows_mode: None, or the global address of the valid prefix lengths and the rows mode of sampled_token:
-      the sampled tokens then lie in the valid prefix of the batch element.
-    """
     st = State(
-        tid=tid, sb=sb, NQK=NQK, H=H, QP=QP, KP=KP, q_p=q_p, k_p=k_p, rows_p=rows_p, lens_p=lens_p
+        tid=tid, sb=sb, NQK=NQK, H=H, QP=QP, KP=KP, q_p=q_p, k_p=k_p, rows_p=rows_p
     )
-    st.rows_mode = rows_mode
     st.lane = tid & 31
     st.warp = tid >> 5
     # the lane's entries of an mma.sync accumulator fragment: rows g and g + 8, columns 2 t and 2 t + 1
@@ -719,14 +651,10 @@ def _eig(
     b = bh // H
     st.h = bh - b * H  # head, of batch b
     st.S = S
-    if cutlass.const_expr(lens_p is not None):
-        st.b = b
-        st.nv = valid_len(lens_p, b, S)  # the valid tokens of the batch element
     st.work = sb + SM_WORK  # also Z [128][32], once G has left it
     # the 16 warp parts of two sums or bounds (the second set at 16; at 4 for the bounds of four warps)
     st.sRed = cute.make_tensor(sptr(Float32, sb + SM_RED), cute.make_layout(32))
 
-    # ------------------------------------------------ Gram matrices: rounds of 48 sampled rows in two cp.async
     # buffers, one round in flight while the previous one is multiplied (stage_first_rounds, gram_round, refill)
     # the warp's blocks of the two matrices: rows 16 mi .. 16 mi + 15, columns 8 nb .. 8 nb + 63
     st.mi = st.warp & 7
@@ -756,7 +684,6 @@ def _eig(
     cute.arch.sync_threads()  # publishes the warp parts of the two traces
     normalize_gram(st, acc)
 
-    # ------------------------------------------------ redistribute G (thread: row rr, columns 16m + 4qq + e)
     st.rr = tid >> 2
     st.qq = tid & 3
     # the staged half of G, f32 [64][128] in SM_WORK
@@ -770,7 +697,6 @@ def _eig(
         cute.arch.sync_threads()  # publishes rows 64 half .. 64 half + 63 of G
         load_rows(st, A, half)
 
-    # ------------------------------------------------ Householder tridiagonalization, 8 segments of 16 steps:
     # in segment ko the column chunks m < ko and the warps < 2 ko are idle
     st.ubuf = sb + SM_UBUF
     st.pbuf = sb + SM_PBUF
@@ -792,7 +718,6 @@ def _eig(
     store_last_block(st, A)
     cute.arch.sync_threads()  # publishes the tridiagonal matrix d, e
 
-    # ------------------------------------------------ e^2 (floored), Gershgorin bounds
     st.e2b = sb + SM_E2
     st.sE2 = cute.make_tensor(sptr(Float32, st.e2b), cute.make_layout(128))
     publish_bounds(st)
@@ -800,7 +725,6 @@ def _eig(
     lo0, hi0 = spectrum_bounds(st)
     span = hi0 - lo0
 
-    # ------------------------------------------------ multisection bisection (division-free Sturm counts):
     # thread = section point sv of eigenvalue jv
     st.jv = tid >> 4
     st.sv = tid & 15
@@ -809,7 +733,6 @@ def _eig(
     publish_eigenvalue(st, lo, hi)
     cute.arch.sync_threads()  # publishes the 32 eigenvalues
 
-    # ------------------------------------------------ inverse iteration (warp 0, one eigenvector per lane)
     st.sZ = cute.make_tensor(sptr(Float32, st.work), cute.make_layout((128, 32), stride=(32, 1)))
     # the pivots [128][32], behind Z
     st.sPiv = cute.make_tensor(
@@ -819,7 +742,6 @@ def _eig(
     inverse_iteration(st, span)
     cute.arch.sync_threads()  # publishes Z and the scales
 
-    # ------------------------------------------------ MGS (one pass, normalizing); warp w holds columns 2w, 2w+1
     za = cute.make_rmem_tensor((4,), Float32)
     zbv = cute.make_rmem_tensor((4,), Float32)
     load_columns(st, za, zbv)
@@ -831,19 +753,16 @@ def _eig(
         cute.arch.sync_threads()  # publishes the normalized column c
         project_out(st, za, zbv, c, buf)
 
-    # ------------------------------------------------ back transform: v = H_0 ... H_125 z
     back_transform(st, za, zbv)
     cute.arch.sync_threads()  # every warp has applied the Householder vectors: their area is free
     store_columns(st, za, zbv)
     stage_hadamard(st, had_p)
     cute.arch.sync_threads()  # publishes the eigenvectors and Hd
 
-    # ------------------------------------------------ U = Hd^T V / sqrt(128), stored as U^T bf16 [32][128]
     st.sHd = cute.make_tensor(sptr(Uint16, st.uhh), cute.make_layout((128, 128), stride=(128, 1)))
     project_basis(st, ut_p, bh)
 
 
-# ------------------------------------------------------------------------------------------------ V helpers
 # What the V scans and V passes of the kernel packages share.
 # V pass: the input rows of a half (128 keys x 256 B, the two halves from the start of shared memory), the offset in
 # the reduction area of the word of a half (the tile it took from the counter), and the byte offset of the tile
@@ -869,8 +788,6 @@ def scan_max(
     NT: cutlass.Constexpr,
     SYNC: cutlass.Constexpr,
 ):
-    """Return max|v - vbar| over all nspare scan slots (loaded with cache operator cop), reduced by the NT threads of
-    the CTA through red. SYNC: wait for the CTA's earlier readers of red first."""
     c = Float32(0.0)
     for i in cutlass.range(tid, nspare, NT, unroll=1):
         c = cute.arch.fmax(
@@ -890,8 +807,6 @@ def scan_max(
 
 @cute.jit
 def next_scan_tiles(sb: Int32, done_p: Int64, tid: Int32):
-    """Return the first of the next four scan tiles of a fused scan CTA: thread 0 takes them from the claim counter,
-    the CTA's smem word RED_SCAN shows them."""
     cute.arch.sync_threads()  # the CTA is done with the word's last value
     if tid == 0:
         cute.arch.store(
@@ -906,8 +821,6 @@ def next_scan_tiles(sb: Int32, done_p: Int64, tid: Int32):
 
 @cute.jit
 def publish_scan(mx: Float32, scanned: Int32, tid: Int32, sb: Int32, done_p: Int64):
-    """Fold the CTA's max|v - vbar| (mx: the thread's part) into the maximum word of the done buffer, then count the
-    CTA's scanned tiles as published; the V pass waits for all tiles and reads the maximum after them."""
     mx = warp_max(mx)
     red = sb + SM_RED
     if (tid & 31) == 0:
@@ -933,13 +846,11 @@ def publish_scan(mx: Float32, scanned: Int32, tid: Int32, sb: Int32, done_p: Int
 
 @cute.jit
 def scan_max_word(done_p: Int64):
-    """Return the maximum of a fused scan, after the wait of basis_cta."""
     return u2f(cute.arch.load(gptr(Uint32, done_p + DONE_MAX), Uint32, sem="acquire", scope="gpu"))
 
 
 @cute.jit
 def store_slot(mx: Float32, tid: Int32, sb: Int32, vmax_p: Int64, slot: Int32):
-    """Store the max|v - vbar| of a scan CTA (mx: the thread's part) into V-scan slot `slot`."""
     mx = warp_max(mx)
     red = sb + SM_RED
     if (tid & 31) == 0:
@@ -965,16 +876,7 @@ def next_tile(word, ctr, tid_h, half):
 
 
 def key_count(k0, n):
-    """The keys of the 16-key group from key k0 that lie below n."""
     return cutlass.max(cutlass.min(n - k0, 16), 0)
-
-
-def tile_live(tl, S, H, T, lens_p):
-    """Whether V tile tl (flat over (batch, head, tile)) holds a valid key: every tile without lens_p."""
-    if lens_p is None:
-        return True
-    bh = tl // T
-    return (tl - bh * T) * 128 < valid_len(lens_p, bh // H, S)
 
 
 def tok_addr(p, bb, row, hh, S, H, pitch):
@@ -995,13 +897,10 @@ def tok_addr(p, bb, row, hh, S, H, pitch):
 
 
 def row_addr(p, bb, row, hh, S, H, pitch):
-    """Global address of row `row` of (batch bb, head hh) of a [B, S, H] tensor of `pitch` bytes per row at p."""
     return p + ((Int64(bb) * Int64(S) + Int64(row)) * Int64(H) + Int64(hh)) * pitch
 
 
 def group16(base, rstride, cnt):
-    """A lane's 8-channel sums, maxima and minima of V over the cnt valid keys of its 16-key group (rows rstride bytes
-    apart from base)."""
     sums = [Float32(0.0)] * 8
     vmx = [Float32(-3.0e38)] * 8
     vmn = [Float32(3.0e38)] * 8
@@ -1028,16 +927,12 @@ def group16(base, rstride, cnt):
     return sums, vmx, vmn
 
 
-def stage_rows(v_p, vin, tid_h, tl, S, H, VP, T, lens_p=None):
-    """cp.async of the 128 x 256 B rows of V tile tl (flat over (batch, head, tile)) into the shared-memory buffer
-    vin by the 256 threads of a V-pass half, thread tid_h eight of the 16-byte parts: row `key` at key * 256, its part p
-    at (p ^ (key >> 4)) % 16. The keys past S are zeros, and with lens_p (the global address of the valid prefix
-    lengths) those from the length of the batch element on. VP: the bytes between consecutive tokens of V."""
+def stage_rows(v_p, vin, tid_h, tl, S, H, VP, T):
     bh = tl // T
     tt = tl - bh * T
     bb = bh // H
     hh = bh - bb * H
-    nk = valid_len(lens_p, bb, S)
+    nk = S
     for it in range(8):
         c = it * 256 + tid_h
         key = c >> 4
@@ -1052,7 +947,7 @@ def stage_rows(v_p, vin, tid_h, tl, S, H, VP, T, lens_p=None):
 
 
 @cute.jit
-def vscan_tiles(v_p, done_p, S, H, VP, T, ntiles, tid, sb, lens_p, lane_map, fold):
+def vscan_tiles(v_p, done_p, S, H, VP, T, ntiles, tid, sb, lane_map, fold):
     """Scan the 128-key tiles that the claim counter of the done buffer hands out (flat over (batch, head, tile)) for
     max|v - vbar|, four tiles at a time. lane_map(u): the (16-key group, 8-channel chunk) of thread u of a tile;
     fold(sums, vmx, vmn, cnt, mx): mx raised by the group of the lane (group16), by the mean of the PV format. The
@@ -1072,27 +967,18 @@ def vscan_tiles(v_p, done_p, S, H, VP, T, ntiles, tid, sb, lens_p, lane_map, fol
         bb = bh // H
         hh = bh - bb * H
         k0 = tt * 128 + 16 * grp
-        nk = valid_len(lens_p, bb, S)
+        nk = S
         cnt = key_count(k0, nk) * tv
         base = tok_addr(v_p, bb, cutlass.min(k0, S - 1), hh, S, H, VP) + Int64(cc * 16)
-        # with lengths: a tile without a valid key is skipped
-        live = cutlass.const_expr(lens_p is None) or tt * 128 < nk
-        if live:
-            sums, vmx, vmn = group16(base, rstride, cnt)
-            mx = fold(sums, vmx, vmn, cnt, mx)
+        sums, vmx, vmn = group16(base, rstride, cnt)
+        mx = fold(sums, vmx, vmn, cnt, mx)
         scanned = scanned + cutlass.min(Int32(4), ntiles - t4)
         t4 = next_scan_tiles(sb, done_p, tid)
     publish_scan(mx, scanned, tid, sb, done_p)
 
 
 @cute.jit
-def vpass_tiles(v_p, done_p, S, H, VP, T, ntiles, tid, sb, lens_p, encode):
-    """Run the tile loop of a V pass in the basis launch: a counter hands out the tiles in descending order to two
-    256-thread halves per CTA; thread = (16-key group, 4-channel quad), the 8 groups of a quad in lanes 8 j .. 8 j + 7.
-    A tile with a valid key goes through the buffer of its half (stage_rows; the next tile is staged while this one
-    is encoded), then encode(wv, sv, tile, bh, tt, k0, cnt, nk, tid_h) of the PV format works on the thread's 16 x 2
-    words wv and their four sums sv; k0, cnt: the first key of its group and its keys below nk, the valid keys of the
-    batch element."""
+def vpass_tiles(v_p, done_p, S, H, VP, T, ntiles, tid, sb, encode):
     half = tid >> 8
     tid_h = tid & 255
     grp = tid_h & 7
@@ -1103,8 +989,7 @@ def vpass_tiles(v_p, done_p, S, H, VP, T, ntiles, tid, sb, lens_p, encode):
     tix = next_tile(word, ctr, tid_h, half)
     if tix < ntiles:
         tl = ntiles - 1 - tix
-        if tile_live(tl, S, H, T, lens_p):
-            stage_rows(v_p, vin, tid_h, tl, S, H, VP, T, lens_p)
+        stage_rows(v_p, vin, tid_h, tl, S, H, VP, T)
     cute.arch.cp_async_commit_group()
     cute.arch.barrier(barrier_id=1 + half, number_of_threads=256)
     nix = next_tile(word, ctr, tid_h, half)
@@ -1113,43 +998,38 @@ def vpass_tiles(v_p, done_p, S, H, VP, T, ntiles, tid, sb, lens_p, encode):
         bh = tile // T
         tt = tile - bh * T
         k0 = tt * 128 + 16 * grp
-        nk = valid_len(lens_p, bh // H, S)
+        nk = S
         cnt = key_count(k0, nk)
         cute.arch.cp_async_wait_group(0)
         cute.arch.barrier(barrier_id=1 + half, number_of_threads=256)
-        live = cutlass.const_expr(lens_p is None) or tt * 128 < nk
         wv = cute.make_rmem_tensor((32,), Uint32)
         sv = cute.make_rmem_tensor((4,), Float32)
-        if live:
-            sums = [Float32(0.0)] * 4
-            for kk in cutlass.range_constexpr(16):
-                w = load_vector(
-                    sptr(
-                        Uint32,
-                        vin + (16 * grp + kk) * 256 + (((cq >> 1) ^ grp) * 16) + (cq & 1) * 8,
-                        8,
-                    ),
-                    2,
-                )
-                for e in cutlass.range_constexpr(2):
-                    wv[kk * 2 + e] = w[e]
-                    sums[2 * e] = sums[2 * e] + bf16_f32(w[e], 0)
-                    sums[2 * e + 1] = sums[2 * e + 1] + bf16_f32(w[e], 1)
-            for e in cutlass.range_constexpr(4):
-                sv[e] = sums[e]
+        sums = [Float32(0.0)] * 4
+        for kk in cutlass.range_constexpr(16):
+            w = load_vector(
+                sptr(
+                    Uint32,
+                    vin + (16 * grp + kk) * 256 + (((cq >> 1) ^ grp) * 16) + (cq & 1) * 8,
+                    8,
+                ),
+                2,
+            )
+            for e in cutlass.range_constexpr(2):
+                wv[kk * 2 + e] = w[e]
+                sums[2 * e] = sums[2 * e] + bf16_f32(w[e], 0)
+                sums[2 * e + 1] = sums[2 * e + 1] + bf16_f32(w[e], 1)
+        for e in cutlass.range_constexpr(4):
+            sv[e] = sums[e]
         cute.arch.barrier(barrier_id=1 + half, number_of_threads=256)
         if nix < ntiles:
             tl = ntiles - 1 - nix
-            if tile_live(tl, S, H, T, lens_p):
-                stage_rows(v_p, vin, tid_h, tl, S, H, VP, T, lens_p)
+            stage_rows(v_p, vin, tid_h, tl, S, H, VP, T)
         cute.arch.cp_async_commit_group()
-        if live:
-            encode(wv, sv, tile, bh, tt, k0, cnt, nk, tid_h)
+        encode(wv, sv, tile, bh, tt, k0, cnt, nk, tid_h)
         tix = nix
         nix = next_tile(word, ctr, tid_h, half)
 
 
-# ------------------------------------------------------------------------------------------------ launch body
 @cute.jit
 def basis_cta(
     q_p: Int64,
@@ -1170,14 +1050,7 @@ def basis_cta(
     vscan_gs,
     vscan,
     vpass,
-    lens_p=None,
-    rows_mode=None,
 ):
-    """The CTA of a basis launch (grid BH + nspare, EIG_THREADS threads): the CTAs below BH solve one eigenproblem
-    each, the nspare others scan V with the scan of the kernel's PV format (FUSED: vscan(ntiles, tid, sb) over the
-    tiles a counter hands out, then its V pass vpass(ntiles, pid, tid, sb); otherwise vscan_gs(cta, tid, sb),
-    grid-stride over all of V). QP, KP: the token pitches of q and k (_eig). sb: the CTA's shared memory. lens_p,
-    rows_mode: the lengths arguments of _eig."""
     tid, _, _ = cute.arch.thread_idx()
     pid, _, _ = cute.arch.block_idx()
     smem = SmemAllocator()
@@ -1186,7 +1059,7 @@ def basis_cta(
     ntiles = BH * T
     # eigenproblems, and the V maxima in the other CTAs
     if pid < BH:
-        _eig(q_p, k_p, rows_p, had_p, ut_p, pid, S, H, QP, KP, NQK, tid, sb, lens_p, rows_mode)
+        _eig(q_p, k_p, rows_p, had_p, ut_p, pid, S, H, QP, KP, NQK, tid, sb)
     elif cutlass.const_expr(not FUSED):
         vscan_gs(pid - BH, tid, sb)
     else:

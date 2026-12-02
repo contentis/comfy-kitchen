@@ -1,42 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Q'/K' pass of the DeCo preparation: rotation, NVFP4 quantization and compensation channels of every 128-token tile.
-
-* A tile of q or k is rotated by the Hadamard matrix (BF16 MMA) and quantized to NVFP4 in 16-channel blocks; the
-  quantization residual dq and the body x - dq are projected on the compensation basis U of RANK directions (TF32
-  MMAs) and quantized the same way into the 2 x RANK compensation channels.
-* Q' = [x - dq | dq U | (x - dq) U] and K' = [x - dq | (x - dq) U | dq U]: Q' K'^T adds the two first-order error
-  terms dq (k - dk)^T and (q - dq) dk^T, projected on U, to the product of the quantized bodies.
-* Out: E2M1 codes to q4 / k4 (128 + 2 RANK channels per token); block scales, as BF16, in a write-coalesced tile layout
-  that the Q/K scale encoding (encode.py) converts to UE4M3; the maxima of each tensor's three scale groups to gmax.
-* QPRE, the score prescale log2(e) / sqrt(128), multiplies the rotated Q before its quantization: the scores arrive
-  in the log2 units the attention exponentiates while the score scale stays a power of two.
-
-TMEM columns of a CTA:
-    * Two rotated tiles (2 x 128), the residual dq as the A operand of the projections (128) and the projections
-      [dq U | (x - dq) U] (2 RANK columns per buffer).
-    * Rank 32: two projection buffers alternate, so the MMA warp projects a tile while the compensation warps still
-      read the previous one. Rank 64: one buffer in the 512 columns; the MMA warp reuses it once those warps loaded it.
-
-Kernel body (qk_kernel): the setup of the CTA and one role per warp, each a function of this module.
-    * A CTA takes a contiguous range of tiles in the order (batch, head), 128-token block, q then k; every role walks
-      that range with its own copy of the tile iterator (_first_tile, _next_tile).
-    * The state object holds what the roles share: the thread's warp and lane, the shared-memory and TMEM addresses,
-      the tile range and the trace-time constants.
-
-Mbarriers, on which the roles meet. A full barrier completes when its producer has published the data, an empty barrier
-when its consumers have released it; the arrivals of a phase are in parentheses.
-    XFULL, XEMPTY    per X ring stage: the tile is copied (the TMA bytes); the rotation that read it is done (MMA warp)
-    XRFULL, XREMPTY  per rotated tile buffer: the rotation is done (MMA warp); the projections that read the buffer are
-                     done (MMA warp)
-    AFULL, AEMPTY    the residual dq, and the prescaled values of a Q tile, are in TMEM (the 16 math warps); the
-                     projections that read them are done (MMA warp)
-    DFULL, DEMPTY    per projection buffer: the projections are done (MMA warp); their last channels are in registers
-                     (the 4 compensation warps)
-    UFULL, UEMPTY    per U operand stage: the basis of a (batch, head) is staged (load warp); the last projection that
-                     reads the stage is done (MMA warp)
-"""
+"""Q'/K' pass of the DeCo preparation: rotation, NVFP4 quantization and compensation channels of every 128-token tile."""
 
 import cutlass
 import cutlass.cute as cute
@@ -45,14 +10,14 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint16, Uint32
 from cutlass.cute.nvgpu import cpasync
 
 from ... import target
-from ...common.dsl import Tcgen05Fence, tcgen05_fence
+from cutlass.experimental.primitives import Tcgen05Fence, tcgen05_fence
 from ...common.expmath import f2u, rcp_or_zero, nvfp4_block_scale, warp_max
 from ...common.mem import gptr, load_invariant, sptr, store_vector
 from comfy_kitchen.backends.cuda.cute.ptx import f32x8_to_e2m1x8
 from types import SimpleNamespace as State
 from ...constants import QPRE
 from ..ptx import e2m1x8_to_f32x8, idesc_bf16, idesc_tf32, mbar_wait_bounded, smem_desc_sw128
-from ..tmem import (
+from ..ptx import (
     ld_tmem_16x32bx2_f32_x32_absmax_wait,
     ld_tmem_f32_x32_wait,
     st_tmem_16x32bx2_f32_x32_wait,
@@ -93,8 +58,6 @@ def _absmax(x):
 
 
 def _nvfp4_codes(x, am):
-    """Return the UE4M3 scale of a 16-value block whose max |x| is am (am / 6 rounded to three mantissa bits)
-    and the block's two words of E2M1 codes."""
     sc = nvfp4_block_scale(am)
     inv = rcp_or_zero(sc)
     y = _mul2_list(x, inv)
@@ -102,8 +65,6 @@ def _nvfp4_codes(x, am):
 
 
 def quant16_dq_knownmax(x, am):
-    """Quantize an NVFP4 block of 16 values whose max |x| is am: return the UE4M3 scale, two words of E2M1 codes and
-    the quantization residual x - dequantized x (one FMA per value)."""
     sc, w0, w1 = _nvfp4_codes(x, am)
     vals = e2m1x8_to_f32x8(w0) + e2m1x8_to_f32x8(w1)
     nsc = -sc
@@ -115,21 +76,17 @@ def quant16_dq_knownmax(x, am):
 
 
 def quant16(x):
-    """Quantize an NVFP4 block of 16 values: return the UE4M3 scale and two words of E2M1 codes."""
     return _nvfp4_codes(x, _absmax(x))
 
 
 def _d_buffer(parity, stages):
-    """Return the projection buffer of a tile of this parity in the ring of `stages` buffers (two or one)."""
     return parity if stages == 2 else 0
 
 
 def _d_rounds(i, stages):
-    """Return the earlier uses of tile i's projection buffer in the ring of `stages` buffers."""
     return i >> 1 if stages == 2 else i
 
 
-# ------------------------------------------------------------------------------------------------ setup
 def _init_barriers(bars):
     """Thread 0: every mbarrier of the CTA, with the arrivals of one phase (16 on AFULL, 4 on each DEMPTY, else one)."""
     for i in range(X_STAGES):
@@ -149,8 +106,6 @@ def _init_barriers(bars):
 
 @cute.jit
 def _stage_hadamard(hadamard, tidx, ht_base):
-    """Every thread: stage its 16-byte chunks (tidx, tidx + QK_THREADS, ...) of the Hadamard matrix as the B operand of
-    the rotation at the shared address ht_base: element (k, n) = hadamard[k, n] at row n, column k (K-major, SW128)."""
     had = Int64(hadamard.iterator.toint())
     hws = []
     for it in cutlass.range_constexpr(4):
@@ -173,16 +128,12 @@ def _stage_hadamard(hadamard, tidx, ht_base):
                 cute.arch.store(sptr(Uint16, dst), hv.to(Uint16))
 
 
-# ------------------------------------------------------------------------------------------------ steps of the roles
 def _tile_origin(st):
-    """Return (bh, rem) of the CTA's first tile t0: its (batch, head) and its position among that bh's 2 NB tiles."""
     bh = st.t0 // st.nb2
     return bh, st.t0 - bh * st.nb2
 
 
 def _first_tile(st):
-    """Return the CTA's first tile as the iterator (kind, sblk, bh, h, b), fastest first: kind 0 for the q tile of a
-    block and 1 for its k tile, 128-token block sblk, (batch, head) index bh = b H + h, head h, batch b."""
     bh, rem = _tile_origin(st)
     sblk = rem >> 1
     kind = rem & 1
@@ -193,8 +144,6 @@ def _first_tile(st):
 
 @cute.jit
 def _next_tile(st, kind, sblk, bh, h, b):
-    """Return the tile after (kind, sblk, bh, h, b): the k tile of the block, then the q tile of the next block, of the
-    next head, of the next batch. The iterator advances without divisions."""
     kind = kind ^ 1
     if kind == 0:
         sblk = sblk + 1
@@ -219,9 +168,6 @@ def _warp_arrive(st, slot):
 
 @cute.jit
 def _tile_outputs(st, codes, scales, rstride, kind, sblk, b, h):
-    """Return where the results of a tile go: the global addresses of its tensor's code rows and scale tiles (kind 0:
-    Q, 1: K; codes: the addresses of q4 and k4, scales: of q_sfv and k_sfv) and the offset of the code row of the tile's
-    first token at head h. A code row is the 128 bytes of a (token, head); rstride: the bytes of a token, 128 H."""
     code_base = codes[0]
     scale_base = scales[0]
     if kind == 1:
@@ -232,16 +178,11 @@ def _tile_outputs(st, codes, scales, rstride, kind, sblk, b, h):
 
 
 def _scale_tile(st, bh, sblk):
-    """Return the index of the first BF16 scale of a tile among the scale tiles of its tensor. A tile holds sfv_tile
-    scales: 1024 of the body, (32-channel group, token, 16-channel block), then the 128 tokens of each 16-channel
-    block of the compensation channels."""
     return (Int64(bh) * Int64(st.NB) + Int64(sblk)) * Int64(st.sfv_tile)
 
 
 @cute.jit
 def _reduce_maxima(st, gmax, maxima):
-    """Reduce each maximum over the warp and, by lane 0, into its word of gmax across the CTAs. maxima: (word of gmax,
-    the thread's maximum) pairs; gmax: its global address."""
     reduced = [(word, warp_max(value)) for word, value in maxima]
     if st.lane == 0:
         # the maxima are non-negative floats: the unsigned maximum of their bits orders them
@@ -258,10 +199,7 @@ def _reduce_maxima(st, gmax, maxima):
             )
 
 
-# ------------------------------------------------------------------------------------------------ load warp
 def _x_views(st, tma, tiles):
-    """Return the views of the TMA copy of a tile into the X ring: (the ring by stage, `tiles` by block and (head,
-    batch)); tiles: the 128-token tiles of the tensor of tma (q or k)."""
     return cpasync.tma_partition(
         tma.atom,
         0,
@@ -273,9 +211,6 @@ def _x_views(st, tma, tiles):
 
 @cute.jit
 def _stage_basis(st, ut_base, bh, ucount):
-    """Load warp: stage the basis of (batch, head) bh, U^T (FP32 [RANK][128]) at the global address ut_base, into U
-    stage ucount & 1 as the K-major SW128 TF32 B operand of the projections: 4 K-boxes of RANK rows x 128 B. Waits
-    UEMPTY of the stage and arrives on its UFULL."""
     us = ucount & 1
     mbar_wait_bounded(st.bars + 8 * (B_UEMPTY + us), ((ucount >> 1) + 1) & 1)
     for blk in cutlass.range_constexpr(st.RANK // 16):
@@ -311,11 +246,6 @@ def _stage_basis(st, ut_base, bh, ucount):
 
 @cute.jit
 def _load_warp(st, ut_base):
-    """Load warp (16): stage the U operand of each (batch, head) from the basis at ut_base; copy tiles to the X ring.
-
-    * _stage_basis waits UEMPTY and arrives on UFULL at the first tile of a (batch, head).
-    * A tile waits XEMPTY of its ring stage (the rotation that read the stage is done); its TMA copy completes XFULL.
-    """
     gQ = cute.local_tile(st.tma_q.tma_tensor, (128, 128), (None, 0, None))
     gK = cute.local_tile(st.tma_k.tma_tensor, (128, 128), (None, 0, None))
     tQs, tQg = _x_views(st, st.tma_q, gQ)
@@ -352,10 +282,7 @@ def _load_warp(st, ut_base):
         kind, sblk, bh, h, b = _next_tile(st, kind, sblk, bh, h, b)
 
 
-# ------------------------------------------------------------------------------------------------ MMA warp
 def _qk_rotation(st, j, idesc):
-    """MMA warp: rotate tile j, xr[j & 1] = X[j % X_STAGES] * Hd. Waits XFULL of the ring stage and XREMPTY of the
-    rotated tile buffer; commits XRFULL of the buffer and XEMPTY of the stage."""
     xs = j % X_STAGES
     s = j & 1
     mbar_wait_bounded(st.bars + 8 * (B_XFULL + xs), (j // X_STAGES) & 1)
@@ -378,17 +305,12 @@ def _qk_rotation(st, j, idesc):
 
 
 def _project(st, d, a, ua, idesc, accumulate):
-    """MMA warp: the RANK TMEM columns at d = (or, with accumulate, +=) the 128 TMEM columns at a times the U operand
-    at the shared address ua, as 16 MMAs of kind::tf32 (K = 8 each)."""
     for kk in range(16):
         bd = smem_desc_sw128(ua + (kk >> 2) * (st.RANK * 128) + (kk & 3) * 32)
         tc_mma(d, a + 8 * kk, bd, idesc, Int32(1 if accumulate else kk), kind="tf32", a_tmem=True)
 
 
 def _qk_projections(st, p, dp, us, idesc, idesc_neg):
-    """MMA warp: the projections of the tile in xr[p] into projection buffer dp, with the basis in U stage us: the
-    residual dq U (dq FP32 in the A region) into the first half and the body (x - dq) U = x U + (-dq) U (x still in
-    xr[p]) into the second; the negated product uses the descriptor's negate-A bit (idesc_neg)."""
     ua = st.u_base + us * st.ustage
     d = st.tm + TM_D + dp * (2 * st.RANK)
     dq = st.tm + TM_DQ
@@ -399,13 +321,6 @@ def _qk_projections(st, p, dp, us, idesc, idesc_neg):
 
 @cute.jit
 def _mma_warp(st):
-    """MMA warp (17): rotate every tile and project it on the basis.
-
-    * The rotation (_qk_rotation) runs one tile ahead: the math warps work on tile i + 1, the compensation warps on i.
-    * The projections of tile i wait UFULL at the first tile of a (batch, head), AFULL (the math warps have stored the
-      residual) and DEMPTY of the tile's projection buffer; they commit DFULL, AEMPTY and XREMPTY, and UEMPTY after
-      the last tile of the (batch, head) or of the CTA.
-    """
     idesc1 = Int32(idesc_bf16(128, 128))
     idesc2 = Int32(idesc_tf32(128, st.RANK))
     idesc2n = Int32(idesc_tf32(128, st.RANK) | (1 << 13))
@@ -441,7 +356,6 @@ def _mma_warp(st):
             bh = bh + 1
 
 
-# ------------------------------------------------------------------------------------------------ compensation warps
 @cute.jit
 def _compensation_warps(st, codes, scales, gmax):
     """Compensation warps (18-21), one per TMEM lane quadrant: quantize the projected channels of every tile to NVFP4.
@@ -516,9 +430,7 @@ def _compensation_warps(st, codes, scales, gmax):
     )
 
 
-# ------------------------------------------------------------------------------------------------ math warps
 def _prescaled(x, am0, am1):
-    """Return the 32 values x and the maxima of their two blocks, each times the score prescale QPRE."""
     pre = Float32(QPRE)
     xs = []
     for j in range(0, 32, 2):
@@ -591,15 +503,24 @@ def _math_warps(st, codes, scales, gmax):
     _reduce_maxima(st, gmax, ((GMAX_Q, mq0), (GMAX_K, mk0)))
 
 
-# ------------------------------------------------------------------------------------------------ kernel
-@cute.jit
-def _qk_body(
-    tiled_mma, tma_q, tma_k, hadamard, uT, q4, k4, q_sfv, k_sfv, gmax, S, H, NB, ntiles, RANK
+@cute.kernel
+def qk_kernel(
+    tiled_mma: cute.TiledMma,
+    tma_q: cpasync.TmaInfo,
+    tma_k: cpasync.TmaInfo,
+    hadamard: cute.Tensor,
+    uT: cute.Tensor,
+    q4: cute.Tensor,
+    k4: cute.Tensor,
+    q_sfv: cute.Tensor,
+    k_sfv: cute.Tensor,
+    gmax: cute.Tensor,
+    S: Int32,
+    H: Int32,
+    NB: Int32,
+    ntiles: Int32,
+    RANK: cutlass.Constexpr,
 ):
-    """Run the Q'/K' pass of the CTA's share of the ntiles tiles: the setup, the role of the thread's warp, the release.
-
-    * RANK: the directions of the basis uT [B, H, RANK, 128].
-    """
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
@@ -701,40 +622,3 @@ def _qk_body(
         cute.arch.dealloc_tmem(
             cute.make_ptr(Float32, tm, cute.AddressSpace.tmem, assumed_align=16), 512
         )
-
-
-@cute.kernel
-def qk_kernel(
-    tiled_mma: cute.TiledMma,
-    tma_q: cpasync.TmaInfo,
-    tma_k: cpasync.TmaInfo,
-    hadamard: cute.Tensor,
-    uT: cute.Tensor,
-    q4: cute.Tensor,
-    k4: cute.Tensor,
-    q_sfv: cute.Tensor,
-    k_sfv: cute.Tensor,
-    gmax: cute.Tensor,
-    S: Int32,
-    H: Int32,
-    NB: Int32,
-    ntiles: Int32,
-    RANK: cutlass.Constexpr,
-):
-    _qk_body(
-        tiled_mma,
-        tma_q,
-        tma_k,
-        hadamard,
-        uT,
-        q4,
-        k4,
-        q_sfv,
-        k_sfv,
-        gmax,
-        S,
-        H,
-        NB,
-        ntiles,
-        RANK,
-    )
