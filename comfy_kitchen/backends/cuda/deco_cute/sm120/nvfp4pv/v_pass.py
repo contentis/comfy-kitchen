@@ -18,15 +18,14 @@ from cutlass.cute.typing import Float8E4M3FN
 from cutlass.utils import SmemAllocator
 
 from ...common.dsl import FPRoundingMode, SaturationMode, cvt_f32x2_to_f8x2
-from ...common.expmath import RN, bf16x2, pow2_ceil, u2f
-from ...common.mem import gptr, load_vector, sptr, store_vector
+from ...common.expmath import RN, bf16_f32, bf16x2, pow2_ceil, u2f
+from ...common.mem import gptr, load_vector, sptr, store_vector, valid_len
 from ...common.ptx import f32x8_to_e2m1x8
 from ...constants import E2M1_MAX, E4M3_MAX, V_MEAN_HEADROOM
 from ..prep.basis import (
     EIG_THREADS,
     SM_VSTG,
     basis_cta,
-    bf16_f32,
     group16,
     key_count,
     scan_max,
@@ -38,7 +37,6 @@ from ..prep.basis import (
 )
 from ..ptx.nvfp4pv import e4m3_to_f32
 from ..ptx.shared import ld_global_nc_b32_hint_pred
-from ..valid_len import valid_len
 from ..geometry import STAGE, SV_OFF
 from .layout import key_tiles, mean_off, store_means, v_scale_off
 

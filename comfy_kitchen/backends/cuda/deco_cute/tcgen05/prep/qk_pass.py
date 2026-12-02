@@ -48,11 +48,12 @@ from cutlass.cute.nvgpu import cpasync
 
 from ... import target
 from ...common.dsl import Tcgen05Fence, tcgen05_fence
-from ...common.expmath import f2u, warp_max
-from ...common.mem import gptr, load_invariant, sptr, store_vector
+from ...common.expmath import f2u, rcp_or_zero, round_m3, warp_max
+from ...common.mem import gptr, load_invariant, sptr, store_vector, valid_len
+from ...common.ptx import f32x8_to_e2m1x8
 from ...common.state import State
 from ...constants import QPRE
-from ..ptx import idesc_bf16, idesc_tf32, mbar_wait_bounded, smem_desc_sw128
+from ..ptx import e2m1x8_to_f32x8, idesc_bf16, idesc_tf32, mbar_wait_bounded, smem_desc_sw128
 from ..tmem import (
     ld_tmem_16x32bx2_f32_x32_absmax_wait,
     ld_tmem_f32_x32_wait,
@@ -60,10 +61,8 @@ from ..tmem import (
     tc_commit,
     tc_mma,
 )
-from ..valid_len import valid_len
 from .basis import GMAX_K, GMAX_Q
 from .encode import sfv_tile_bytes
-from .quant import quant16, quant16_dq_knownmax
 
 QK_THREADS = 22 * 32  # 16 math warps, load warp 16, MMA warp 17, compensation warps 18-21
 X_STAGES = 3  # input tile ring depth
@@ -78,6 +77,49 @@ B_AFULL, B_AEMPTY, B_DFULL, B_DEMPTY = (
 )
 B_UFULL, B_UEMPTY = 2 * X_STAGES + 10, 2 * X_STAGES + 12
 QK_NBARS = 2 * X_STAGES + 14
+_SIXTH = 0.16666667163372040
+
+
+def _mul2_list(x, s):
+    out = []
+    for j in range(0, len(x), 2):
+        p = cute.arch.mul_packed_f32x2((x[j], x[j + 1]), (s, s))
+        out += [p[0], p[1]]
+    return out
+
+
+def _absmax(x):
+    am = cute.math.absf(x[0])
+    for j in range(1, len(x)):
+        am = cute.arch.fmax(am, cute.math.absf(x[j]))
+    return am
+
+
+def _nvfp4_codes(x, am):
+    """Return the UE4M3 scale of a 16-value block whose max |x| is am (am / 6 rounded to three mantissa bits, round_m3)
+    and the block's two words of E2M1 codes."""
+    sc = round_m3(am * Float32(_SIXTH))
+    inv = rcp_or_zero(sc)
+    y = _mul2_list(x, inv)
+    return sc, f32x8_to_e2m1x8(y[0:8]), f32x8_to_e2m1x8(y[8:16])
+
+
+def quant16_dq_knownmax(x, am):
+    """Quantize an NVFP4 block of 16 values whose max |x| is am: return the UE4M3 scale, two words of E2M1 codes and
+    the quantization residual x - dequantized x (one FMA per value)."""
+    sc, w0, w1 = _nvfp4_codes(x, am)
+    vals = e2m1x8_to_f32x8(w0) + e2m1x8_to_f32x8(w1)
+    nsc = -sc
+    dq = []
+    for j in range(0, 16, 2):
+        p = cute.arch.fma_packed_f32x2((vals[j], vals[j + 1]), (nsc, nsc), (x[j], x[j + 1]))
+        dq += [p[0], p[1]]
+    return sc, w0, w1, dq
+
+
+def quant16(x):
+    """Quantize an NVFP4 block of 16 values: return the UE4M3 scale and two words of E2M1 codes."""
+    return _nvfp4_codes(x, _absmax(x))
 
 
 def _d_buffer(parity, stages):

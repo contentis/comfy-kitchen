@@ -16,11 +16,10 @@ import cutlass.cute as cute
 import cutlass.utils as utils
 from cutlass import Float32, Int32, Int64, Uint32
 
-from ...common.expmath import bf16x2, e4m3x4, f2u, pow2_ceil_448, u2f, warp_max
-from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector
+from ...common.expmath import bf16_f32, bf16x2, e4m3x4, f2u, pow2_ceil_448, warp_max
+from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector, valid_len
 from ...constants import KEY_TILE, V_MEAN_HEADROOM
 from ..prep.basis import GMAX_V
-from ..valid_len import valid_len
 
 V_BLOCK = KEY_TILE  # keys per mean: one KV tile of the attention
 V_THREADS = 256
@@ -100,8 +99,8 @@ def _v_scan_body(v, v_mean, gmax, S, H, VP, NB, nunits, lens):
             for r in cutlass.range(nvalid, unroll=8):
                 w = load_invariant(Uint32, vb + base + Int64(r) * row_bytes, 4)
                 for e in cutlass.range_constexpr(4):
-                    lo = u2f(w[e] << Uint32(16))
-                    hi = u2f(w[e] & Uint32(0xFFFF0000))
+                    lo = bf16_f32(w[e], 0)
+                    hi = bf16_f32(w[e], 1)
                     sums[2 * e] = sums[2 * e] + lo
                     sums[2 * e + 1] = sums[2 * e + 1] + hi
                     mins[2 * e] = cute.arch.fmin(mins[2 * e], lo)
@@ -112,8 +111,8 @@ def _v_scan_body(v, v_mean, gmax, S, H, VP, NB, nunits, lens):
             for e in cutlass.range_constexpr(4):
                 wbits = bf16x2(sums[2 * e] * rcp_n, sums[2 * e + 1] * rcp_n)
                 words.append(wbits)
-                mlo = u2f(wbits << Uint32(16))
-                mhi = u2f(wbits & Uint32(0xFFFF0000))
+                mlo = bf16_f32(wbits, 0)
+                mhi = bf16_f32(wbits, 1)
                 acc = cute.arch.fmax(acc, cute.arch.fmax(maxs[2 * e] - mlo, mlo - mins[2 * e]))
                 acc = cute.arch.fmax(
                     acc, cute.arch.fmax(maxs[2 * e + 1] - mhi, mhi - mins[2 * e + 1])
@@ -165,7 +164,7 @@ def _v_encode_body(v, v8, v_mean, gmax, S, H, VP, NB, nunits, lens):
             mw = load_vector(gptr(Uint32, maddr, 16), 4)
             mu = []
             for e in cutlass.range_constexpr(4):
-                mu += [u2f(mw[e] << Uint32(16)), u2f(mw[e] & Uint32(0xFFFF0000))]
+                mu += [bf16_f32(mw[e], 0), bf16_f32(mw[e], 1)]
             base = (
                 (Int64(b) * Int64(S) + Int64(s0)) * row_bytes
                 + Int64(hh) * Int64(256)
@@ -180,8 +179,8 @@ def _v_encode_body(v, v8, v_mean, gmax, S, H, VP, NB, nunits, lens):
                 for e in cutlass.range_constexpr(4):
                     pr = cute.arch.mul_packed_f32x2(
                         (
-                            u2f(w[e] << Uint32(16)) - mu[2 * e],
-                            u2f(w[e] & Uint32(0xFFFF0000)) - mu[2 * e + 1],
+                            bf16_f32(w[e], 0) - mu[2 * e],
+                            bf16_f32(w[e], 1) - mu[2 * e + 1],
                         ),
                         (inv8, inv8),
                     )

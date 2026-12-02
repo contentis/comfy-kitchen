@@ -11,6 +11,9 @@ def _make_entry(sms, sm12x):
     import cutlass.cute as cute
     import torch
 
+    from .runtime import workspace
+    from .sm120.geometry import launch_plan
+
     dtype_map = {
         torch.bfloat16: cutlass.BFloat16,
         torch.uint8: cutlass.Uint8,
@@ -33,16 +36,13 @@ def _make_entry(sms, sm12x):
     tensor = ((b, s, h, 128), torch.bfloat16)
     inputs = (tensor,) * 3 + (((1,), torch.int32), ((128, 128), torch.bfloat16))
     if sm12x:
-        from .sm120.geometry import launch_plan
         from .sm120.host import deco
-        from .sm120.runtime import workspace
 
         plan = launch_plan(b, s, h, sms)
         buffers = (*workspace(b, s, h, plan), tensor)
         entry, scalar_count = deco, len(plan)
     else:
         from .host import make_host
-        from .tcgen05.runtime import workspace
 
         buffers = (*workspace(b, s, h), tensor, ((1,), torch.float32))
         entry, scalar_count = make_host(sms), 3

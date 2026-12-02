@@ -11,9 +11,8 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.utils import SmemAllocator
 
-from ...common.expmath import e4m3x4, f2u, pow2_ceil_448, u2f, warp_max
+from ...common.expmath import bf16_f32, e4m3x4, f2u, pow2_ceil_448, qk_scale_product, u2f, warp_max
 from ...common.mem import gptr, load_vector, sptr, store_vector
-from .basis import bf16_f32
 from .qk_pass import TILE_SCALES
 
 from ..geometry import ENCODE_THREADS
@@ -63,7 +62,7 @@ def encode_kernel(
         gmv[j] = mv
     gq = [pow2_ceil_448(gmv[j]) for j in range(3)]
     gk = [pow2_ceil_448(gmv[3 + j]) for j in range(3)]
-    prod = cute.arch.fmax(cute.arch.fmax(gq[0] * gk[0], gq[1] * gk[1]), gq[2] * gk[2])
+    prod = qk_scale_product(gq, gk)
     minp = u2f(Uint32((127 + 7 + msl) << 23))
     ep = Int32(f2u(prod) >> Uint32(23))
     em = Int32(f2u(minp) >> Uint32(23))

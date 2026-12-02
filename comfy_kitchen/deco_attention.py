@@ -113,11 +113,9 @@ def _deco(
             inputs.append(x)
         out = q.new_empty((b, s, h, d))
         sms = torch.cuda.get_device_properties(q.device).multi_processor_count
-        if _sm12x(q.device):
-            from .backends.cuda.deco_cute.sm120.runtime import run as launch
-        else:
-            from .backends.cuda.deco_cute.tcgen05.runtime import run as launch
-        launch(run, inputs, rows, rotation, out, sms)
+        from .backends.cuda.deco_cute.runtime import run as launch
+
+        launch(run, inputs, rows, rotation, out, sms, sm12x=_sm12x(q.device))
         return out.transpose(1, 2)
 
 

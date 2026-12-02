@@ -12,7 +12,7 @@
   on the tiles another counter hands out, joined by the eigensolver CTAs as basis_cta describes; the V pass is a
   launch of its own otherwise.
 * The scan and the pass are those of the kernel package (<kernel package>/v_pass.py), whose basis kernel is basis_cta
-  with them; the helpers both V passes share are here (bf16_f32, group16, stage_rows).
+  with them; the helpers both V passes share are here (group16, stage_rows).
 """
 
 import cutlass
@@ -21,12 +21,11 @@ from cutlass import Float32, Int16, Int32, Int64, Uint16, Uint32
 from cutlass.utils import SmemAllocator
 
 from ...common.dsl import MMALayout, ldmatrix, nanosleep
-from ...common.expmath import bf16x2, f2u, hash01, u2f, warp_max, warp_sum
-from ...common.mem import cp_async16, gptr, load_invariant, load_vector, sptr, store_vector
+from ...common.expmath import bf16_f32, bf16x2, f2u, hash01, u2f, warp_max, warp_sum
+from ...common.mem import cp_async16, gptr, load_invariant, load_vector, sptr, store_vector, valid_len
 from ...common.state import State
 from ...constants import INV_SQRT_HEAD_DIM
 from ..ptx.shared import ld_global_nc_b32_hint_pred, ld_shared_f32_v4_pred, mma_bf16
-from ..valid_len import valid_len
 
 EIG_THREADS = 512
 NIT_BIS = 6
@@ -998,11 +997,6 @@ def tok_addr(p, bb, row, hh, S, H, pitch):
 def row_addr(p, bb, row, hh, S, H, pitch):
     """Global address of row `row` of (batch bb, head hh) of a [B, S, H] tensor of `pitch` bytes per row at p."""
     return p + ((Int64(bb) * Int64(S) + Int64(row)) * Int64(H) + Int64(hh)) * pitch
-
-
-def bf16_f32(w, j):
-    """BF16 half j (0: low, 1: high) of the word w as f32."""
-    return u2f(w << Uint32(16)) if j == 0 else u2f(w & Uint32(0xFFFF0000))
 
 
 def group16(base, rstride, cnt):

@@ -39,7 +39,7 @@ import cutlass.cute as cute
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32
 
 from ...common.expmath import bf16x2, f2u, subnormal_scale, u2f
-from ...common.mem import gptr, load_invariant, load_vector, mbar_wait, sptr, store_vector
+from ...common.mem import gptr, load_invariant, load_vector, mbar_wait, sptr, store_vector, valid_len
 from ...common.state import State
 from ..ptx.nvfp4pv import (
     atom_add_shared_u32_elect,
@@ -48,7 +48,6 @@ from ..ptx.nvfp4pv import (
     ld_global_nc_b32_pred,
 )
 from ..ptx.shared import ldsm_b16_x4, ldsm_b16_x4_trans, mma_bf16, mma_nvf4
-from ..valid_len import valid_len
 from ..geometry import IMG_NOVM, SK_OFF, SKSF_OFF, STAGE, SV_OFF, SVM_OFF, SVSF_OFF
 from .layout import key_tiles
 from .softmax import softmax_phase

@@ -22,7 +22,7 @@ from cutlass import Float32, Int32, Int64, Uint8, Uint16, Uint32
 from cutlass.utils import SmemAllocator
 
 from ...common.expmath import bf16x2, f2u, round_m3, warp_max
-from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector
+from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector, valid_len
 from ...constants import E2M1_MAX, QK_CHANNELS, QK_SCALE_ATOMS, QPRE
 from ..ptx.shared import (
     e2m1x2_to_f32x2,
@@ -31,7 +31,6 @@ from ..ptx.shared import (
     mma_bf16,
     st_global_b32_v2_hint,
 )
-from ..valid_len import valid_len
 from .basis import row_addr, tok_addr
 
 QK_THREADS = 256

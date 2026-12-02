@@ -18,7 +18,7 @@ import cutlass.cute as cute
 import cutlass.utils as utils
 from cutlass import Float32, Int32, Int64, Uint8, Uint16, Uint32
 
-from ...common.expmath import e4m3x4, f2u, pow2_ceil_448, u2f
+from ...common.expmath import bf16_f32, e4m3x4, f2u, pow2_ceil_448, qk_scale_product, u2f
 from ...common.mem import gptr, load_invariant, sptr, store_vector
 from ...constants import E4M3_MAX, qk_scale_atoms
 from .basis import GMAX_Q, GMAX_V
@@ -90,7 +90,7 @@ def encode_kernel(
     gq0, gq1, gq2, gk0, gk1, gk2 = (
         pow2_ceil_448(_gmax(gb, word)) for word in range(GMAX_Q, GMAX_V)
     )
-    prod = cute.arch.fmax(cute.arch.fmax(gq0 * gk0, gq1 * gk1), gq2 * gk2)
+    prod = qk_scale_product((gq0, gq1, gq2), (gk0, gk1, gk2))
     if prod < Float32(MIN_PROD):
         e_up = (Int32(f2u(Float32(MIN_PROD) / prod) >> Uint32(23)) - Int32(127) + Int32(1)) >> 1
         fup = u2f(Uint32(e_up + Int32(127)) << Uint32(23))
@@ -161,14 +161,14 @@ def encode_kernel(
                         wq1 = cute.arch.load(sptr(Uint32, sg + encode_pad128(o1)), Uint32)
                         wk0 = cute.arch.load(sptr(Uint32, sg + staged + encode_pad128(o0)), Uint32)
                         wk1 = cute.arch.load(sptr(Uint32, sg + staged + encode_pad128(o1)), Uint32)
-                        fq[0] = u2f(wq0 << Uint32(16))
-                        fq[1] = u2f(wq0 & Uint32(0xFFFF0000))
-                        fq[2] = u2f(wq1 << Uint32(16))
-                        fq[3] = u2f(wq1 & Uint32(0xFFFF0000))
-                        fk[0] = u2f(wk0 << Uint32(16))
-                        fk[1] = u2f(wk0 & Uint32(0xFFFF0000))
-                        fk[2] = u2f(wk1 << Uint32(16))
-                        fk[3] = u2f(wk1 & Uint32(0xFFFF0000))
+                        fq[0] = bf16_f32(wq0, 0)
+                        fq[1] = bf16_f32(wq0, 1)
+                        fq[2] = bf16_f32(wq1, 0)
+                        fq[3] = bf16_f32(wq1, 1)
+                        fk[0] = bf16_f32(wk0, 0)
+                        fk[1] = bf16_f32(wk0, 1)
+                        fk[2] = bf16_f32(wk1, 0)
+                        fk[3] = bf16_f32(wk1, 1)
                     else:
                         # the atom's four blocks of compensation channels: the Q/K pass stored the scales of both
                         # tensors in the block order of Q', and K' holds the two halves swapped

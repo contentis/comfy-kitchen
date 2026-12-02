@@ -130,6 +130,13 @@ def pow2_ceil_448(m):
     return pow2_ceil(cute.math.mul(m, Float32(1.0 / E4M3_MAX), rounding=RN))
 
 
+def qk_scale_product(q_scales, k_scales):
+    return cute.arch.fmax(
+        cute.arch.fmax(q_scales[0] * k_scales[0], q_scales[1] * k_scales[1]),
+        q_scales[2] * k_scales[2],
+    )
+
+
 def round_m3(x):
     """Return x (FP32, >= 0) rounded to 3 mantissa bits, nearest even, at any exponent."""
     b = f2u(x)
@@ -137,11 +144,15 @@ def round_m3(x):
     return u2f(b & Uint32(0xFFF00000))
 
 
+def bf16_f32(w, j):
+    """BF16 half j (0: low, 1: high) of the word w as f32."""
+    return u2f(w << Uint32(16)) if j == 0 else u2f(w & Uint32(0xFFFF0000))
+
 def scale_bf16x2(x, a):
     """Return the i32 word of the two BF16 halves of the i32 word x, each times the f32 a, rounded back to BF16: each
     half in the high 16 bits of an f32, one packed multiply of the pair, then the packing of bf16x2."""
-    lo = u2f(Uint32(x) << Uint32(16))
-    hi = u2f(Uint32(x) & Uint32(0xFFFF0000))
+    lo = bf16_f32(Uint32(x), 0)
+    hi = bf16_f32(Uint32(x), 1)
     return Int32(bf16x2(*cute.arch.mul_packed_f32x2((lo, hi), (a, a))))
 
 

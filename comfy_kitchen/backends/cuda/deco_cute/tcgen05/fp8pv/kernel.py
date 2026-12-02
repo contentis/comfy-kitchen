@@ -20,7 +20,7 @@ Kernel object (PingPongAttention):
     kernel     the CTA body: the setup of the CTA, then one branch per warp role
     _run_*     the operands of the load, MMA and softmax roles; the epilogue's loop over the work tiles is in its branch
 Elsewhere: the roles' loops and steps (load.py, mma.py, softmax.py, epilogue.py), the host entry (launch.py), the
-per-target schedule constants (tuning.py).
+per-target schedule constants.
 MMAs:
     * QK: the compile target's (../qk.py). PV: issued in K phases of pv_k keys (mma.py), N = 144 against [V | ones].
     * The columns of O_j after V take the sums of P over each KV tile: the row sum of exactly the P that the PV
@@ -28,7 +28,7 @@ MMAs:
 """
 
 import dataclasses
-from typing import Tuple
+from typing import NamedTuple, Tuple
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -49,7 +49,6 @@ from ...common.state import State
 from ...constants import HEAD_DIM
 from .. import qk
 from ..ptx import ld_global_nc_f32
-from . import tuning
 from .epilogue import EpilogueRole
 from .load import LoadRole
 from .mma import MEANS_A_BYTES, MEANS_TILER, MmaRole
@@ -66,6 +65,41 @@ from .sched import (
     thread_group,
 )
 from .softmax import SoftmaxRole
+
+
+class Tuning(NamedTuple):
+    # The load warp's wait for a free K/V ring slot: 0 waits by test_wait; n > 0 polls try_wait with an n ns
+    # nanosleep between probes.
+    load_sleep_ns: int
+    # The MMA warp probes softmax warpgroup 0's S-empty credit (try_wait) before issuing PV0; without the probe it
+    # waits for the credit before QK1.
+    s_probe: bool
+    # The rescale of O_j (the anchor moved) loops over its 16-column chunks instead of being unrolled into the
+    # softmax step.
+    rescale_loop: bool
+    # The softmax step does the bookkeeping of a means batch (block-sum read-back, zeroing, A-operand store, row-sum
+    # add) in one branch on the step after the batch ended.
+    vs_batched: bool
+
+
+TUNING = {
+    "sm_100": Tuning(
+        load_sleep_ns=32,
+        s_probe=False,
+        rescale_loop=True,
+        vs_batched=False,
+    ),
+    "sm_103": Tuning(
+        load_sleep_ns=0,
+        s_probe=True,
+        rescale_loop=False,
+        vs_batched=False,
+    ),
+}
+
+# K/V ring slots, each holding K(i) and V(i-1). Three: the means operands of V smoothing follow the ring in shared
+# memory and must stay within the address range of a shared-memory descriptor.
+KV_STAGE = 3
 
 
 def _rebase_mbar_array(arr, off):
@@ -103,13 +137,13 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         self.v_dtype = cutlass.Float8E4M3FN
         self.o_dtype = cutlass.BFloat16
         mma_tiler = (128, 128)
-        tune = tuning.tuning()
+        tune = TUNING[target.arch_name()]
         self.qk = qk.for_target(mma_tiler, rank)
         self.load_sleep_ns = tune.load_sleep_ns
         self.s_probe = tune.s_probe
         self.rescale_loop = tune.rescale_loop
         self.vs_batched = tune.vs_batched
-        self.kv_stage = tuning.KV_STAGE
+        self.kv_stage = KV_STAGE
         # V smoothing (mma.py): a means batch has vs_tiles KV tiles and as many v_mean rows. The sum of P over KV tile
         # t is in column 128 + t % 8 of O_j and becomes K slot t % 8 of the means MMA's A operand (K slot = column)
         self.vs_tiles = 8

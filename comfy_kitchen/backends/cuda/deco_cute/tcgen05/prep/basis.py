@@ -33,12 +33,12 @@ from ...common.mem import (
     mbar_wait,
     sptr,
     store_vector,
+    valid_len,
 )
 from ...common.state import State
 from ...constants import INV_SQRT_HEAD_DIM
 from ..ptx import idesc_bf16, smem_desc_mn_sw128
 from ..tmem import ld_tmem_f32_x32_wait, tc_commit, tc_mma
-from ..valid_len import valid_len
 
 EIG_THREADS = 288  # eigensolver CTA: eight row warps and the pivot warp
 # Per-call words of gmax (module docstring): count; first Q' and K' maximum, V maximum
