@@ -12,13 +12,15 @@ from cutlass.cute.typing import (
     Float32,
     Int16,
     Int32,
+    Int64,
     Uint16,
     Uint32,
 )
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from .. import target
-from ..constants import E2M1_MAX, E4M3_MAX, SUBNORMAL_ULPS
+from ..constants import E2M1_MAX, E4M3_MAX, INV_SQRT_HEAD_DIM, SUBNORMAL_ULPS
+from .mem import gptr, load_invariant, load_vector, sptr, store_vector
 from cutlass.experimental.primitives import (
     FPRoundingMode,
     SaturationMode,
@@ -181,3 +183,41 @@ def hash01(i, key):
     h = (h ^ (h >> Uint32(15))) * Uint32(0x846CA68B)
     h = h ^ (h >> Uint32(16))
     return Float32(h >> Uint32(8)) * Float32(1.0 / 16777216.0) - Float32(0.5)
+
+
+@cute.jit
+def stage_hadamard(src, dst, tid, threads: cutlass.Constexpr):
+    for it in cutlass.range_constexpr(2048 // threads):
+        ci = it * threads + tid
+        words = load_invariant(Uint32, src + Int64(ci) * 16, 4)
+        store_vector(sptr(Uint32, dst + ci * 16, 16), tuple(words[i] for i in range(4)))
+
+
+@cute.jit
+def project_basis(
+    had_addr, z_addr, out, bh, tid, threads: cutlass.Constexpr,
+    rank: cutlass.Constexpr, out_dtype: cutlass.Constexpr,
+):
+    # Each lane projects eight eigenvectors onto one column of the rotation.
+    had = cute.make_tensor(sptr(Uint16, had_addr), cute.make_layout((128, 128), stride=(128, 1)))
+    dcol = tid & 127
+    for part in cutlass.range_constexpr(rank * 16 // threads):
+        rg = (tid >> 7) + part * (threads // 128)
+        uo = cute.make_rmem_tensor((8,), Float32)
+        uo.fill(0.0)
+        for j in cutlass.range(128, unroll=4):
+            hv = u2f(had[j, dcol].to(Uint32) << Uint32(16))
+            v0 = load_vector(sptr(Float32, z_addr + (j * rank + 8 * rg) * 4, 16), 4)
+            v1 = load_vector(sptr(Float32, z_addr + (j * rank + 8 * rg + 4) * 4, 16), 4)
+            for e in cutlass.range_constexpr(4):
+                uo[e] = uo[e] + hv * v0[e]
+                uo[4 + e] = uo[4 + e] + hv * v1[e]
+        for e in cutlass.range_constexpr(8):
+            r = 8 * rg + e
+            value = uo[e] * Float32(INV_SQRT_HEAD_DIM)
+            idx = (Int64(bh) * rank + r) * 128 + dcol
+            if cutlass.const_expr(out_dtype == Float32):
+                cute.arch.store(gptr(Float32, out + idx * 4), value)
+            else:
+                bits = bf16x2(value, Float32(0.0)).to(Uint16)
+                cute.arch.store(gptr(Uint16, out + idx * 2), bits)

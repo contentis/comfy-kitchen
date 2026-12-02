@@ -11,10 +11,9 @@ from cutlass import Float32, Int16, Int32, Int64, Uint16, Uint32
 from cutlass.utils import SmemAllocator
 
 from cutlass.experimental.primitives import MMALayout, ldmatrix, nanosleep
-from ...common.expmath import bf16_f32, bf16x2, f2u, hash01, u2f, warp_max, warp_sum
+from ...common.expmath import bf16_f32, f2u, hash01, project_basis, stage_hadamard, u2f, warp_max, warp_sum
 from ...common.mem import cp_async16, gptr, load_invariant, load_vector, sptr, store_vector
 from types import SimpleNamespace as State
-from ...constants import INV_SQRT_HEAD_DIM
 from ..ptx import ld_global_nc_b32_hint_pred, ld_shared_f32_v4_pred, mma_bf16
 
 EIG_THREADS = 512
@@ -590,41 +589,6 @@ def store_columns(st, za, zbv):
 
 
 @cute.jit
-def stage_hadamard(st, had_p):
-    """Copies the Hadamard matrix Hd (BF16 [128][128] at had_p) over the packed Householder vectors (SM_UHH), which
-    every warp has applied (back_transform, barrier): the thread four 16-byte parts."""
-    for it in cutlass.range_constexpr(4):
-        ci = it * EIG_THREADS + st.tid
-        w4 = load_invariant(Uint32, had_p + Int64(ci) * 16, 4)
-        store_vector(sptr(Uint32, st.uhh + ci * 16, 16), (w4[0], w4[1], w4[2], w4[3]))
-
-
-@cute.jit
-def project_basis(st, ut_p, bh):
-    """U = Hd^T V / sqrt(128) from Hd in SM_UHH and the eigenvectors V in Z (stage_hadamard, store_columns, barrier):
-    thread (d = tid & 127, rg = tid >> 7) sums column d of Hd against the eigenvectors r = 8 rg .. 8 rg + 7 and
-    stores U^T[r][d] in BF16 at ut_p [bh][r][d]."""
-    dcol = st.tid & 127
-    rg = st.tid >> 7
-    uo = cute.make_rmem_tensor((8,), Float32)
-    uo.fill(0.0)
-    for j in cutlass.range(128, unroll=4):
-        hv = u2f(st.sHd[j, dcol].to(Uint32) << Uint32(16))
-        v0 = load_vector(sptr(Float32, st.work + (j * 32 + 8 * rg) * 4, 16), 4)
-        v1 = load_vector(sptr(Float32, st.work + (j * 32 + 8 * rg + 4) * 4, 16), 4)
-        for e in cutlass.range_constexpr(4):
-            uo[e] = uo[e] + hv * v0[e]
-            uo[4 + e] = uo[4 + e] + hv * v1[e]
-    sc = Float32(INV_SQRT_HEAD_DIM)
-    for e in cutlass.range_constexpr(8):
-        r = 8 * rg + e
-        hb = bf16x2(uo[e] * sc, Float32(0.0))
-        cute.arch.store(
-            gptr(Uint16, ut_p + (Int64(bh) * 4096 + Int64(r * 128 + dcol)) * 2), hb.to(Uint16)
-        )
-
-
-@cute.jit
 def _eig(
     q_p: Int64,
     k_p: Int64,
@@ -756,11 +720,10 @@ def _eig(
     back_transform(st, za, zbv)
     cute.arch.sync_threads()  # every warp has applied the Householder vectors: their area is free
     store_columns(st, za, zbv)
-    stage_hadamard(st, had_p)
+    stage_hadamard(had_p, st.uhh, st.tid, EIG_THREADS)
     cute.arch.sync_threads()  # publishes the eigenvectors and Hd
 
-    st.sHd = cute.make_tensor(sptr(Uint16, st.uhh), cute.make_layout((128, 128), stride=(128, 1)))
-    project_basis(st, ut_p, bh)
+    project_basis(st.uhh, st.work, ut_p, bh, st.tid, EIG_THREADS, 32, Uint16)
 
 
 # What the V scans and V passes of the kernel packages share.

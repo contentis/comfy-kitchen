@@ -9,7 +9,7 @@ import cutlass.utils as utils
 from cutlass import Float32, Int32, Int64, Uint32
 
 from cutlass.experimental.primitives import Tcgen05Fence, tcgen05_fence
-from ...common.expmath import RN, f2u, hash01, rcp_or_zero, u2f, warp_sum
+from ...common.expmath import RN, f2u, hash01, project_basis, rcp_or_zero, stage_hadamard, u2f, warp_sum
 from ...common.mem import (
     cp_async16,
     gptr,
@@ -20,7 +20,6 @@ from ...common.mem import (
     store_vector,
 )
 from types import SimpleNamespace as State
-from ...constants import INV_SQRT_HEAD_DIM
 from ..ptx import idesc_bf16, smem_desc_mn_sw128
 from ..ptx import ld_tmem_f32_x32_wait, tc_commit, tc_mma
 
@@ -167,8 +166,8 @@ def _eig_state(tidx, RANK):
     smem = utils.SmemAllocator()
     # vh: Householder vectors [k][128]; before the first reflector, the matrix that _gram stages
     vh_p = smem.allocate_array(Float32, 128 * 128, byte_alignment=16)
-    # zb: L, then z [i][slot] (padded rows); dm: D- [i][slot], later Hd [j][128] as FP32. The two hold the aligned
-    # operand images of the Gram MMAs first
+    # Both buffers initially hold Gram operands. Later zb holds L and padded Z.
+    # dm holds D-, then the packed BF16 rotation followed by compact FP32 Z.
     zb_p = smem.allocate_array(Float32, 128 * _ZS, byte_alignment=1024)
     dm_p = smem.allocate_array(Float32, 128 * 128, byte_alignment=1024)
     # pb: p = tau A v of a Householder step [128]; rb: the two rows published for the pivot warp [2][128], and the
@@ -1043,35 +1042,6 @@ def _cluster_repair(st, span: Float32):
 
 
 @cute.jit
-def _stage_hadamard_f32(st, hadamard: cute.Tensor):
-    """Every thread: Hd (BF16, 2048 16-byte chunks) as FP32 into the D- buffer, which is free after the cluster
-    repair; the barrier after the reflector pair products publishes it."""
-    hb = Int64(hadamard.iterator.toint())
-    for it in cutlass.range_constexpr(8):
-        ch = st.tidx + EIG_THREADS * it
-        if ch < 2048:
-            w = load_invariant(Uint32, hb + Int64(ch * 16), 4)
-            store_vector(
-                sptr(Uint32, st.dmb + ch * 32, 16),
-                (
-                    w[0] << Uint32(16),
-                    w[0] & Uint32(0xFFFF0000),
-                    w[1] << Uint32(16),
-                    w[1] & Uint32(0xFFFF0000),
-                ),
-            )
-            store_vector(
-                sptr(Uint32, st.dmb + ch * 32 + 16, 16),
-                (
-                    w[2] << Uint32(16),
-                    w[2] & Uint32(0xFFFF0000),
-                    w[3] << Uint32(16),
-                    w[3] & Uint32(0xFFFF0000),
-                ),
-            )
-
-
-@cute.jit
 def _reflector_pair_products(st):
     for jp in cutlass.range(st.warp, 63, EIG_THREADS // 32):
         x4 = load_vector(sptr(Uint32, st.vhb + (2 * jp) * 512 + st.lane * 16, 16), 4)
@@ -1143,7 +1113,7 @@ def _apply_reflector_pair(st, vec, jp, mo: cutlass.Constexpr):
 
 @cute.jit
 def _back_transform(st):
-    """Threads < 256, after the barrier that publishes the c_j: z <- H_0 ... H_125 z in registers and back to zb. tpe
+    """Threads < 256, after the barrier that publishes the c_j: z <- H_0 ... H_125 z in registers and into compact Z. tpe
     threads per vector, each holding the rows 4 tpe m + 4 q + e of the ng row groups m; two reflectors per round, in
     segments of 2 tpe pairs: the reflectors of segment mo are zero on the row groups before mo."""
     sZ = st.sZ
@@ -1159,43 +1129,16 @@ def _back_transform(st):
         for m in cutlass.range_constexpr(ng):
             for e in cutlass.range_constexpr(4):
                 z[4 * m + e] = sZ[4 * tpe * m + 4 * qt + e, cq]
+        compact_z = cute.make_tensor(
+            sptr(Float32, st.dmb + 32768), cute.make_layout((128, st.RANK), stride=(st.RANK, 1))
+        )
         vec = State(z=z, vs0=vs0, vs1=vs1, qt=qt)
         for mo in cutlass.range_constexpr(ng - 1, -1, -1):
             for jp in cutlass.range(min(2 * tpe * mo + 2 * tpe - 1, 62), 2 * tpe * mo - 1, -1):
                 _apply_reflector_pair(st, vec, jp, mo)
         for m in cutlass.range_constexpr(ng):
             for e in cutlass.range_constexpr(4):
-                sZ[4 * tpe * m + 4 * qt + e, cq] = z[4 * m + e]
-
-
-@cute.jit
-def _write_basis(st, uT: cute.Tensor, bh: Int32):
-    """Threads < 256, after the barrier that publishes the back-transformed z: write U = Hd^T Z / sqrt(128) to uT of bh
-    (Hd is in the D- buffer); a thread takes 16 rotated channels of one basis vector out of every 32."""
-    if st.tidx < 256:
-        for part in cutlass.range_constexpr(st.RANK // 32):
-            urow = st.lane  # basis vector (U^T row)
-            if cutlass.const_expr(part > 0):
-                urow = urow + 32 * part
-            k0 = st.warp * 16  # 16 rotated channels, the same for every lane of the warp
-            accu = cute.make_rmem_tensor((16,), Float32)
-            accu.fill(0.0)
-            for j in cutlass.range(128, unroll=2):
-                zj = st.sZ[j, urow]
-                for c4 in cutlass.range_constexpr(4):
-                    h4 = load_vector(sptr(Uint32, st.dmb + (j * 128 + k0 + 4 * c4) * 4, 16), 4)
-                    for e in cutlass.range_constexpr(4):
-                        accu[4 * c4 + e] = accu[4 * c4 + e] + zj * u2f(h4[e])
-            s128 = Float32(INV_SQRT_HEAD_DIM)
-            ub = (
-                Int64(uT.iterator.toint())
-                + Int64(bh) * Int64(st.RANK * 512)
-                + Int64((urow * 128 + k0) * 4)
-            )
-            for c4 in cutlass.range_constexpr(4):
-                dst = ub + Int64(16 * c4)
-                words = tuple(f2u(accu[4 * c4 + e] * s128) for e in range(4))
-                store_vector(gptr(Uint32, dst, 16), words)
+                compact_z[4 * tpe * m + 4 * qt + e, cq] = z[4 * m + e]
 
 
 @cute.kernel
@@ -1264,9 +1207,11 @@ def eig_kernel(
     _cluster_repair(st, span)
 
     # back-transform: z <- H_0 ... H_125 z, then U = Hd^T Z / sqrt(128)
-    _stage_hadamard_f32(st, hadamard)
+    if st.tidx < 256:
+        stage_hadamard(Int64(hadamard.iterator.toint()), st.dmb, st.tidx, 256)
     _reflector_pair_products(st)
     cute.arch.sync_threads()
     _back_transform(st)
     cute.arch.sync_threads()
-    _write_basis(st, uT, bh)
+    if st.tidx < 256:
+        project_basis(st.dmb, st.dmb + 32768, Int64(uT.iterator.toint()), bh, st.tidx, 256, RANK, Float32)
