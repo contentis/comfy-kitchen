@@ -373,6 +373,8 @@ logging.getLogger("comfy_kitchen.dispatch").setLevel(logging.DEBUG)
 ```
 
 
+See [TVM FFI for CUDA operators](docs/tvm-ffi.md) for ahead-of-time CuTe builds.
+
 ## Testing
 
 Run the test suite with pytest:

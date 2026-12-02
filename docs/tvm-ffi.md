@@ -1,4 +1,6 @@
-# DeCo CuTe DSL build
+# TVM FFI for CUDA operators
+
+## Build and test DeCo
 
 Use Linux with CUDA 13, PyTorch, CuTe DSL 4.8.1, apache-tvm-ffi 0.1.16, and a C linker.
 Expose a B200 or B300 as device zero. CuTe reads the GPU's shared-memory capacity during tracing.
@@ -25,7 +27,7 @@ Other CUDA providers can call `comfy_kitchen._build.tvm_ffi.export_cute` with th
 host function and argument descriptors. Use `<function>_sm<major><minor>` as the
 exported symbol, with optional `_<sm_count>` for device-specific schedules.
 
-## Provenance
+## DeCo provenance
 
 Derived from [TensorRT-LLM DeCo PR #22614](https://github.com/NVIDIA/TensorRT-LLM/pull/22614),
 revision `6b529341af77f98e9c796510b03f0cdf7cf38128`, under Apache-2.0.
