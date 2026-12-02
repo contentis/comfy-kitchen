@@ -20,11 +20,15 @@ def test_fallback_and_tag_contract():
         ck.deco_attention(q, q, q, token_tags=torch.zeros(16, dtype=torch.int32))
 
 
-@pytest.mark.parametrize(("b", "h", "s", "tagged"), [(1, 24, 12288, False), (2, 3, 9217, True)])
-def test_b300_module(b, h, s, tagged):
+@pytest.mark.parametrize(
+    ("b", "h", "s", "tagged"), [(1, 3, 4097, False), (1, 24, 12288, False), (2, 3, 9217, True)]
+)
+def test_deco_module(b, h, s, tagged):
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     device = torch.device("cuda", torch.cuda.current_device())
+    if s == 4097 and torch.cuda.get_device_capability(device)[0] != 12:
+        pytest.skip("SM12x short-sequence route")
     if not _tvm_ffi.available("deco_attention_v1", "deco", device):
         pytest.skip("build the DeCo module first")
     with torch.inference_mode():
@@ -70,7 +74,7 @@ def test_b300_module(b, h, s, tagged):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_short_sequence_routes_to_torch():
-    q = torch.randn((1, 4, 4352, 128), device="cuda", dtype=torch.bfloat16)
+    q = torch.randn((1, 4, 2048, 128), device="cuda", dtype=torch.bfloat16)
     expected = functional.scaled_dot_product_attention(q, q, q)
     assert torch.equal(ck.deco_attention(q, q, q), expected)
 

@@ -16,13 +16,13 @@ _NAMES = {Arch.sm_100a: "sm_100", Arch.sm_103a: "sm_103"}
 @functools.cache
 def arch() -> Arch:
     target = BaseDSL._get_dsl().get_arch_enum()
-    if target not in _NAMES:
+    if target not in _NAMES and target not in (Arch.sm_120a, Arch.sm_121a):
         raise NotImplementedError(f"no in-tree DeCo kernels for {target}")
     return target
 
 
 def arch_name() -> str:
-    """Return the target's name without the feature suffix ("sm_100", "sm_103", "sm_107"); tcgen05 targets only."""
+    """Return the tcgen05 target name without its feature suffix."""
     return _NAMES[arch()]
 
 

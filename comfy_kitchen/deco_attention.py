@@ -53,6 +53,11 @@ def _tagged_rows(tags, priority):
     return ranked.flatten().gather(0, index).masked_fill(total == 0, 0).int()
 
 
+@torch.compiler.assume_constant_result
+def _sm12x(device):
+    return torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
+
+
 def _buffers(q, b, s, h):
     # Argument order of the upstream preparation host. Its Q/K rows hold packed E2M1 bytes.
     tiles = (s + 127) // 128
@@ -131,9 +136,14 @@ def _deco(
                 x = x.clone()
             inputs.append(x)
         out = q.new_empty((b, s, h, d))
+        sms = torch.cuda.get_device_properties(q.device).multi_processor_count
+        if _sm12x(q.device):
+            from .backends.cuda.deco_cute.sm120.runtime import run as run_sm12x
+
+            run_sm12x(run, inputs, rows, rotation, out, sms)
+            return out.transpose(1, 2)
         # Upstream splits the last partial persistent wave when there are at least four
         # KV tiles per piece. Only its arrival counters require initialization.
-        sms = torch.cuda.get_device_properties(q.device).multi_processor_count
         units = ((s + 255) // 256) * b * h
         tail = units % sms
         parts = max(1, min(sms // tail, ((s + 127) // 128) // 4)) if tail else 1
@@ -160,7 +170,7 @@ def _module_support(kwargs):
         _valid_inputs(q, k, v)
         and kwargs.get("attn_mask") is None
         and not kwargs.get("dropout_p", 0.0)
-        and q.shape[2] > 9216
+        and (q.shape[2] >= 4096 if _sm12x(q.device) else q.shape[2] > 9216)
         and not kwargs.get("is_causal", False)
         and not kwargs.get("enable_gqa", False)
         and kwargs.get("scale") in (None, 128**-0.5, 1.0 / 128**0.5)

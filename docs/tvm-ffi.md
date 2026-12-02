@@ -3,7 +3,9 @@
 ## Build and test DeCo
 
 Use Linux with CUDA 13, PyTorch, CuTe DSL 4.8.1, apache-tvm-ffi 0.1.16, and a C linker.
-Expose a B200 or B300 as device zero. CuTe reads the GPU's shared-memory capacity during tracing.
+Expose a B200 (SM100), B300 (SM103), RTX Blackwell (SM120), or GB10 (SM121) as device zero.
+CuTe reads GPU properties during tracing. SM120 and SM121 share the NVFP4 kernel source
+and export separate architecture-specific entries.
 
 ```bash
 python -m comfy_kitchen.backends.cuda.deco_cute.build --output bundle
@@ -20,8 +22,8 @@ python -m comfy_kitchen._build.tvm_ffi --name deco_attention_v1 --output bundle 
 ```
 
 Deploy the shared library and its sibling `lib/` directory together. Install CK with the
-`tvm-ffi` extra and set the bundle path before importing CK. The tested host tag is
-`linux_x86_64`. Warm up the operator before CUDA Graph capture.
+`tvm-ffi` extra and set the bundle path before importing CK. The tested host tags are
+`linux_x86_64` (SM120) and `linux_aarch64` (SM121). Warm up the operator before CUDA Graph capture.
 
 Other CUDA providers can call `comfy_kitchen._build.tvm_ffi.export_cute` with their
 host function and argument descriptors. Use `<function>_sm<major><minor>` as the
