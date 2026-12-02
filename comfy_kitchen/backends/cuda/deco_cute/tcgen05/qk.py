@@ -23,9 +23,6 @@ Classes, one per MMA width of the compile target (the operand layouts, the TMA a
 factors, the load warp's copies and the MMA warp's scale-factor staging SMEM -> TMEM and QK issue):
     sm_103a  QkK96    two K = 96 MMAs
     sm_100a  QkK64    three K = 64 MMAs
-    sm_107a  QkK128   one K = 128 MMA (head channels) and one K = 64 MMA (compensation channels), Q' in TMEM; at rank
-                      64 two K = 128 MMAs (head channels, compensation channels)
-Rank 64 is offered where the target has the K = 128 instruction and the TMEM columns for the wider Q' (ranks).
 """
 
 import cutlass
@@ -38,34 +35,12 @@ from cutlass.cute.nvgpu.common import OperandMajorMode
 
 from .. import target
 from ..common.dsl import CTAGroup, Tcgen05CpShape, make_tmem_ptr, tcgen05_cp
-from ..constants import DEFAULT_RANK, QK_ROW_BYTES, RANKS, qk_channels, qk_scale_atoms
+from ..constants import QK_ROW_BYTES, qk_channels, qk_scale_atoms
 from .ptx import smem_desc_sw128
 
 ROW_ELEMS = (
     2 * QK_ROW_BYTES
 )  # E2M1 codes of a Q' / K' row, the first qk_channels(rank) of them used
-
-
-def ranks():
-    """Return the ranks of the compile target's QK: all with the K = 128 instruction, else the default rank alone."""
-    return RANKS if target.has_k128_fp4_mma() else (DEFAULT_RANK,)
-
-
-# ------------------------------------------- Layouts of the block-scaled operands and their scale factors
-def k128_mma(n, a_source, cta_group=tcgen05.CtaGroup.ONE):
-    """Return the K = 128 kind::mxf4nvf4 MMA (SM107MmaMXF4NVF4Op): M = 128, N = n, UE4M3 scales per 16 elements."""
-    return cute.make_tiled_mma(
-        tcgen05.SM107MmaMXF4NVF4Op(cutlass.Float8E4M3FN, 16, (128, n, 128), cta_group, a_source)
-    )
-
-
-def k128_view(mma128, tiler, x):
-    """Return the staged tiles x of a K = 64 B layout as the K = 128 B operand of mma128, with the stage mode of x."""
-    view = cute.slice_(
-        sm100_utils.make_smem_layout_b(mma128, tiler, cutlass.Float4E2M1FN, 1).outer,
-        (None, None, None, 0),
-    )
-    return cute.make_tensor(x.iterator, cute.append(view, cute.get(x.layout, mode=[3])))
 
 
 def sm103_ab_layout(rows, stages):
@@ -112,7 +87,7 @@ class QkK96:
 
     sf_dtype = cutlass.Float8E4M3FN
     k_smem_dtype = cutlass.Uint8
-    q_tmem = False  # Q' read from TMEM (QkK128)
+    q_tmem = False
     sf_vec_size = 16
     tmem_qsf_offset = 192
 
@@ -832,111 +807,8 @@ class QkK64(QkK96):
         si_handle.commit()
 
 
-class QkK128(QkK64):
-    """The QK of targets with the K = 128 instruction (sm_107a): the K = 64 operands, Q' read from TMEM.
-
-    * Head channels (128): one K = 128 block-scaled MMA (SM107MmaMXF4NVF4Op). Compensation channels: one K = 64 MMA
-      at rank 32 (64 channels), a second K = 128 MMA at rank 64 (128 channels).
-    * All read the same K' stages and scale-factor slots: a pair of K blocks of the K = 64 layouts lies as a K = 128
-      operand does.
-    * Q' in TMEM: the MMA warp copies each Q stage into its slot once per work tile. A slot has eight channels per
-      column (two slots of 24 columns at rank 32, of 32 at rank 64) and lies past the kernel's 512 columns.
-    """
-
-    q_tmem = True
-    tmem_q_offset = 512  # Q' slots 0 and 1 (eight E2M1 codes per column)
-    q_stage_bytes = 128 * ROW_ELEMS // 2
-
-    def __init__(self, mma_tiler, rank):
-        super().__init__(mma_tiler, rank)
-        # K = 128 MMAs of a QK: over every whole pair of K blocks (the K = 64 MMA takes a last single block)
-        self.k128_mmas = self.k_blocks // 2
-        if self.q_slot(2) > cute.arch.get_max_tmem_alloc_cols(target.arch_name()):
-            raise ValueError("the Q' slots exceed the TMEM columns of this target")
-
-    def q_slot(self, j):
-        """Return the first TMEM column of Q' slot j."""
-        return self.tmem_q_offset + j * (self.channels // 8)
-
-    def mma_setup(self, tiled_mma, tmem_ptr, sQ, sK, sf_smem, sf_layouts):
-        """Return the QK state with Q' in TMEM: the K = 64 scale-factor setup, then the TMEM-A MMAs and their operands.
-
-        The K' fragments of both MMAs lie over the same stages (the stage mode of sK kept: the K ring interleaves with
-        V); each of the two Q' slots has a view in the K = 64 and in the K = 128 layout.
-        """
-        qk_mma = super().mma_setup(tiled_mma, tmem_ptr, sQ, sK, sf_smem, sf_layouts)
-        cta_group = tiled_mma.op.cta_group
-        a_tmem = tcgen05.OperandSource.TMEM
-        mma64 = self.make_tiled_mma(cta_group, a_tmem)
-        mma128 = k128_mma(self.mma_tiler_mnk[1], a_tmem, cta_group)
-        rows = self.mma_tiler_mnk[0]
-        thr64, thr128 = mma64.get_slice(0), mma128.get_slice(0)
-        q64_layout = thr64.make_fragment_A(thr64.partition_shape_A((rows, self.channels))).layout
-        q128_layout = thr128.make_fragment_A(
-            thr128.partition_shape_A((rows, 128 * self.k128_mmas))
-        ).layout
-        slots = []
-        for j in range(2):
-            q = cute.recast_ptr(tmem_ptr + self.q_slot(j), dtype=cutlass.Float4E2M1FN)
-            slots.append((cute.make_tensor(q, q64_layout), cute.make_tensor(q, q128_layout)))
-        sK128 = k128_view(mma128, self.pad_tiler, sK)
-        return (
-            mma64,
-            None,
-            mma64.make_fragment_B(sK),
-            qk_mma[3],
-            qk_mma[4],
-            (mma128, slots, mma128.make_fragment_B(sK128)),
-        )
-
-    def q_operand(self, qk_mma, q_stage):
-        """Return None: issue_qk reads Q' slot j."""
-        return None
-
-    def k_operand(self, qk_mma, k_stage):
-        return super().k_operand(qk_mma, k_stage), qk_mma[5][2][None, None, None, k_stage]
-
-    def q_to_tmem(self, tmem_base, j, sq_addr, q_stage):
-        """Copy Q' of Q stage q_stage into TMEM slot j: one 128 x 32-byte tcgen05.cp per 64-channel K block.
-
-        The copies run in order with later MMAs; the caller makes sure that no MMA issued before them still reads the
-        slot. sq_addr: the shared address of stage 0.
-        """
-        taddr = tmem_base + self.q_slot(j)
-        q_addr = sq_addr + q_stage * self.q_stage_bytes
-        with cute.arch.elect_one():
-            for kb in range(self.k_blocks):
-                dst = taddr + kb * 8
-                desc = smem_desc_sw128(q_addr + kb * 32)
-                tcgen05_cp(
-                    Tcgen05CpShape.SHAPE_128X256B,
-                    make_tmem_ptr(dst, cutlass.Int32),
-                    desc,
-                    group=CTAGroup.CTA_1,
-                )
-
-    def issue_qk(self, qk_mma, j, d, descs, si_handle):
-        """Issue QK_j from Q' slot j and commit its S credit.
-
-        K = 128 MMAs over the K-block pairs (0, 1) and, at rank 64, (2, 3); then the K = 64 issue from the block
-        after them, block 2 at rank 32 and none at rank 64.
-        """
-        mma128 = qk_mma[5][0]
-        sfA, sfB = qk_mma[3][3], qk_mma[4][3]
-        (sA, sA128), (sB, sB128) = qk_mma[5][1][j], descs[1]
-        qk128 = cutlass.new_from_mlir_values(mma128, cutlass.extract_mlir_values(mma128))
-        for i in range(self.k128_mmas):
-            qk128.set(tcgen05.Field.SFA, sfA[(None, None, 2 * i)].iterator)
-            qk128.set(tcgen05.Field.SFB, sfB[(None, None, 2 * i)].iterator)
-            qk128.set(tcgen05.Field.ACCUMULATE, i != 0)
-            cute.gemm(qk128, d, sA128[(None, None, i)], sB128[(None, None, i)], d)
-        super().issue_qk(qk_mma, j, d, (sA, sB), si_handle, k0=2 * self.k128_mmas)
-
-
 def for_target(mma_tiler, rank):
-    """Return the QK of the compile target at a compensation rank it takes (one of ranks()): QkK96, QkK128 or QkK64."""
+    """Select the QK tile implementation for the compile target."""
     if target.has_k96_fp4_mma():
         return QkK96(mma_tiler, rank)
-    if target.has_k128_fp4_mma():
-        return QkK128(mma_tiler, rank)
     return QkK64(mma_tiler, rank)

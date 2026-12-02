@@ -1,16 +1,41 @@
-"""Link CuTe TVM FFI host objects for multiple GPU targets into one Linux library."""
+"""Compile and link ahead-of-time CuTe functions for the TVM FFI runtime."""
 
 import argparse
+import os
 import shutil
 import subprocess
 import sys
 import sysconfig
 import tempfile
+from importlib.metadata import version
 from pathlib import Path
 
 
 def host_tag():
     return sysconfig.get_platform().replace("-", "_").replace(".", "_").lower()
+
+
+def export_cute(make_entry, *, cuda_arch, symbol, name, output, objects_only=False):
+    """Compile a provider's host function and argument descriptors for one CUDA target."""
+    if sys.platform != "linux":
+        raise RuntimeError("The CuTe artifact builder currently supports Linux")
+    for package, expected in (("nvidia-cutlass-dsl", "4.8.1"), ("apache-tvm-ffi", "0.1.16")):
+        if version(package) != expected:
+            raise ValueError(f"Expected {package}=={expected}")
+    os.environ["CUTE_DSL_ARCH"] = cuda_arch
+    import cutlass.cute as cute
+
+    entry, args = make_entry()
+    stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+    compiled = cute.compile(entry, *args, stream, options="--enable-tvm-ffi")
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output) as tmp:
+        obj = Path(tmp) / f"{symbol}.{host_tag()}.o"
+        compiled.export_to_c(str(obj), function_name=symbol)
+        if objects_only:
+            obj.replace(output / obj.name)
+        else:
+            link_module([obj], name, output)
 
 
 def link_module(objects, name, output):

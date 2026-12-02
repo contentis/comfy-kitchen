@@ -140,7 +140,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         self.qk_mma_tiler = mma_tiler
         self.pv_mma_tiler = (mma_tiler[0], self.head_dim_v, mma_tiler[1])
         # keys per PV MMA (its K): 32, or 64 where the target has the K = 64 FP8 MMA
-        self.pv_k = 64 if target.has_k64_fp8_mma() else 32
+        self.pv_k = 32
         # S loads that also return the row maximum (tcgen05.ld.red)
         self.use_ld_red = target.has_tmem_ld_red()
         # bytes of one K phase of a V stage (pv_k rows of 128 MN-major E4M3 channels), and of the ones block

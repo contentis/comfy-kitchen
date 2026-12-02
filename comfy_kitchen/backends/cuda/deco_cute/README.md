@@ -50,7 +50,7 @@ Use a native Linux build host with CUDA 13, PyTorch, CuTe DSL 4.8.1 (CUDA 13 lib
 
 ## Add a function
 
-- **Export** each implementation under `<function>_sm<major><minor>`. Append `_<sm_count>` only for a schedule that needs it. Use a unique function name in `compiled.export_to_c(..., function_name=...)` for each variant and save it as `<function-variant>.<host-tag>.o`. Link them with the helper above.
+- **Export** each implementation under `<function>_sm<major><minor>`. Append `_<sm_count>` only for a schedule that needs it. Pass a factory returning the host function and its compile-time arguments to `comfy_kitchen._build.tvm_ffi.export_cute`. Use a unique symbol per variant. The helper supplies the PyTorch stream descriptor, compiles, and exports a host-tagged object or shared library.
 - **Register** the operation in the CUDA backend when its host artifact and TVM FFI runtime are installed. Its constraints check inputs and call `_tvm_ffi.available(module_name, function_name, x.device)`. Existing native-extension operations still require the native extension.
 - **Invoke** the selected symbol from the PyTorch operator, with its normal device and allocation handling:
 
@@ -67,4 +67,4 @@ The loader prefers the exact SM-count variant, then the architecture-wide varian
 
 ## Kernel provenance
 
-The vendored CuTe DSL kernels and helpers come from [TensorRT-LLM DeCo PR #22614](https://github.com/NVIDIA/TensorRT-LLM/pull/22614), revision `6b529341af77f98e9c796510b03f0cdf7cf38128`, under Apache-2.0. This copy includes the tcgen05 FP8-PV implementation. CK supplies the host launch and build entry points. The vendored package initializers were reduced to avoid importing the upstream API, and the runtime helper uses Python logging. The upstream GPU kernel bodies are unchanged.
+The vendored CuTe DSL kernels and helpers come from [TensorRT-LLM DeCo PR #22614](https://github.com/NVIDIA/TensorRT-LLM/pull/22614), revision `6b529341af77f98e9c796510b03f0cdf7cf38128`, under Apache-2.0. This copy includes the tcgen05 FP8-PV implementation. CK supplies the host launch and build entry points. The vendored package initializers were reduced to avoid importing the upstream API. CK removes the upstream eager launcher, sampling helpers, and unused architecture variants. The retained B200 and B300 kernel schedules and math are unchanged.

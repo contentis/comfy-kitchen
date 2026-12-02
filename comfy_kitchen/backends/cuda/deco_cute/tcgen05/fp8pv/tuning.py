@@ -56,13 +56,6 @@ TUNING = {
         vs_batched=False,
         lens_own_loads=("mma", "softmax", "epilogue", "store"),
     ),
-    "sm_107": Tuning(
-        load_sleep_ns=0,
-        s_probe=False,
-        rescale_loop=False,
-        vs_batched=True,
-        lens_own_loads=("load", "mma", "softmax", "epilogue", "store"),
-    ),
 }
 
 # K/V ring slots, each holding K(i) and V(i-1). Three: the means operands of V smoothing follow the ring in shared
