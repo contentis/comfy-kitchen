@@ -22,8 +22,6 @@ TMEM columns of a CTA:
 Kernel body (qk_kernel): the setup of the CTA and one role per warp, each a function of this module.
     * A CTA takes a contiguous range of tiles in the order (batch, head), 128-token block, q then k; every role walks
       that range with its own copy of the tile iterator (_first_tile, _next_tile).
-    * With valid prefix lengths the CTAs share the live tiles in the same order (_live_tiles), and the load warp
-      stores zero block scales for the other tiles (_zero_scales).
     * The state object holds what the roles share: the thread's warp and lane, the shared-memory and TMEM addresses,
       the tile range and the trace-time constants.
 
@@ -48,10 +46,10 @@ from cutlass.cute.nvgpu import cpasync
 
 from ... import target
 from ...common.dsl import Tcgen05Fence, tcgen05_fence
-from ...common.expmath import f2u, rcp_or_zero, round_m3, warp_max
-from ...common.mem import gptr, load_invariant, sptr, store_vector, valid_len
-from ...common.ptx import f32x8_to_e2m1x8
-from ...common.state import State
+from ...common.expmath import f2u, rcp_or_zero, nvfp4_block_scale, warp_max
+from ...common.mem import gptr, load_invariant, sptr, store_vector
+from comfy_kitchen.backends.cuda.cute.ptx import f32x8_to_e2m1x8
+from types import SimpleNamespace as State
 from ...constants import QPRE
 from ..ptx import e2m1x8_to_f32x8, idesc_bf16, idesc_tf32, mbar_wait_bounded, smem_desc_sw128
 from ..tmem import (
@@ -77,7 +75,6 @@ B_AFULL, B_AEMPTY, B_DFULL, B_DEMPTY = (
 )
 B_UFULL, B_UEMPTY = 2 * X_STAGES + 10, 2 * X_STAGES + 12
 QK_NBARS = 2 * X_STAGES + 14
-_SIXTH = 0.16666667163372040
 
 
 def _mul2_list(x, s):
@@ -96,9 +93,9 @@ def _absmax(x):
 
 
 def _nvfp4_codes(x, am):
-    """Return the UE4M3 scale of a 16-value block whose max |x| is am (am / 6 rounded to three mantissa bits, round_m3)
+    """Return the UE4M3 scale of a 16-value block whose max |x| is am (am / 6 rounded to three mantissa bits)
     and the block's two words of E2M1 codes."""
-    sc = round_m3(am * Float32(_SIXTH))
+    sc = nvfp4_block_scale(am)
     inv = rcp_or_zero(sc)
     y = _mul2_list(x, inv)
     return sc, f32x8_to_e2m1x8(y[0:8]), f32x8_to_e2m1x8(y[8:16])
@@ -183,20 +180,9 @@ def _tile_origin(st):
     return bh, st.t0 - bh * st.nb2
 
 
-def _blocks(lens, b, S):
-    """With lengths: the 128-token blocks of batch element b that hold a valid token."""
-    return (valid_len(lens, b, S) + 127) >> 7
-
-
-def _live_blocks(st, b):
-    return _blocks(st.lens, cutlass.min(b, st.B - 1), st.S)
-
-
 def _first_tile(st):
     """Return the CTA's first tile as the iterator (kind, sblk, bh, h, b), fastest first: kind 0 for the q tile of a
     block and 1 for its k tile, 128-token block sblk, (batch, head) index bh = b H + h, head h, batch b."""
-    if st.lens is not None:
-        return st.first
     bh, rem = _tile_origin(st)
     sblk = rem >> 1
     kind = rem & 1
@@ -208,14 +194,11 @@ def _first_tile(st):
 @cute.jit
 def _next_tile(st, kind, sblk, bh, h, b):
     """Return the tile after (kind, sblk, bh, h, b): the k tile of the block, then the q tile of the next block, of the
-    next head, of the next batch. The iterator advances without divisions. With lengths a head ends with the last live
-    block of its batch element, and the batch elements without a valid token are passed over."""
+    next head, of the next batch. The iterator advances without divisions."""
     kind = kind ^ 1
     if kind == 0:
         sblk = sblk + 1
         blocks = st.NB
-        if cutlass.const_expr(st.lens is not None):
-            blocks = _live_blocks(st, b)
         if sblk == blocks:
             sblk = 0
             bh = bh + 1
@@ -223,10 +206,6 @@ def _next_tile(st, kind, sblk, bh, h, b):
             if h == st.H:
                 h = 0
                 b = b + 1
-                if cutlass.const_expr(st.lens is not None):
-                    while (b < st.B) & (_live_blocks(st, b) == 0):
-                        b = b + 1
-                        bh = bh + st.H
     return kind, sblk, bh, h, b
 
 
@@ -331,7 +310,7 @@ def _stage_basis(st, ut_base, bh, ucount):
 
 
 @cute.jit
-def _load_warp(st, ut_base, scales):
+def _load_warp(st, ut_base):
     """Load warp (16): stage the U operand of each (batch, head) from the basis at ut_base; copy tiles to the X ring.
 
     * _stage_basis waits UEMPTY and arrives on UFULL at the first tile of a (batch, head).
@@ -371,30 +350,6 @@ def _load_warp(st, ut_base, scales):
                 tma_bar_ptr=st.bars_p + (B_XFULL + xs),
             )
         kind, sblk, bh, h, b = _next_tile(st, kind, sblk, bh, h, b)
-    if cutlass.const_expr(st.lens is not None):
-        _zero_scales(st, scales)
-
-
-@cute.jit
-def _zero_scales(st, scales):
-    """Load warp, with lengths: store zero block scales for the tiles without a valid token among the CTA's range of
-    all tiles (t0_all, n_all), which no role visits. scales: the global addresses of (q_sfv, k_sfv)."""
-    z = Uint32(0)
-    end = st.t0_all + st.n_all
-    # per (batch, head) of the range: its tiles from the first block without a valid token on
-    for bh in cutlass.range(st.t0_all // st.nb2, (end + st.nb2 - 1) // st.nb2):
-        t0 = bh * st.nb2
-        for t in cutlass.range(
-            cutlass.max(st.t0_all, t0 + 2 * _live_blocks(st, bh // st.H)),
-            cutlass.min(end, t0 + st.nb2),
-        ):
-            rem = t - t0
-            base = scales[0]
-            if rem & 1 == 1:
-                base = scales[1]
-            base = base + _scale_tile(st, bh, rem >> 1) * Int64(2)
-            for c in cutlass.range(st.lane, st.sfv_tile // 8, 32):
-                store_vector(gptr(Uint32, base + Int64(c * 16), 16), (z, z, z, z))
 
 
 # ------------------------------------------------------------------------------------------------ MMA warp
@@ -459,11 +414,7 @@ def _mma_warp(st):
         _qk_rotation(st, Int32(0), idesc1)
     bh_prev = Int32(-1)
     ucount = Int32(-1)
-    if cutlass.const_expr(st.lens is not None):
-        kind, sblk, bh, h, b = _first_tile(st)
-        rem = Int32(0)
-    else:
-        bh, rem = _tile_origin(st)
+    bh, rem = _tile_origin(st)
     for i in cutlass.range(st.n):
         if i + 1 < st.n:
             _qk_rotation(st, i + 1, idesc1)
@@ -481,19 +432,13 @@ def _mma_warp(st):
         tc_commit(st.bars + 8 * B_AEMPTY)
         tc_commit(st.bars + 8 * (B_XREMPTY + p))
         # the tile's position in its (batch, head): the U stage is released after the last one
-        if cutlass.const_expr(st.lens is not None):
-            # with lengths the last one is the k tile of the last live block of the batch element
-            if (i + 1 == st.n) or ((kind == 1) & (sblk + 1 == _live_blocks(st, b))):
-                tc_commit(st.bars + 8 * (B_UEMPTY + (ucount & 1)))
-            kind, sblk, bh, h, b = _next_tile(st, kind, sblk, bh, h, b)
-        else:
-            rem = rem + 1
-            if rem == st.nb2:
-                rem = 0
-            if (i + 1 == st.n) or (rem == 0):
-                tc_commit(st.bars + 8 * (B_UEMPTY + (ucount & 1)))
-            if rem == 0:
-                bh = bh + 1
+        rem = rem + 1
+        if rem == st.nb2:
+            rem = 0
+        if (i + 1 == st.n) or (rem == 0):
+            tc_commit(st.bars + 8 * (B_UEMPTY + (ucount & 1)))
+        if rem == 0:
+            bh = bh + 1
 
 
 # ------------------------------------------------------------------------------------------------ compensation warps
@@ -521,8 +466,6 @@ def _compensation_warps(st, codes, scales, gmax):
         mbar_wait_bounded(st.bars + 8 * (B_DFULL + dp), _d_rounds(i, st.d_stages) & 1)
         tcgen05_fence(Tcgen05Fence.AFTER_THREAD_SYNC)
         tok = sblk * 128 + row
-        if cutlass.const_expr(st.lens is not None):
-            n_tok = valid_len(st.lens, b, st.S)
         code_base, scale_base, row0 = _tile_outputs(st, codes, scales, rstride, kind, sblk, b, h)
         soff = _scale_tile(st, bh, sblk) + Int64(1024 + lq * 32 + st.lane)
         for part in cutlass.range_constexpr(st.RANK // 16):
@@ -536,8 +479,6 @@ def _compensation_warps(st, codes, scales, gmax):
             for grp in cutlass.range_constexpr(2):
                 cq = part * 2 + grp
                 sg, w0, w1 = quant16(dv[16 * grp : 16 * grp + 16])
-                if cutlass.const_expr(st.lens is not None):
-                    sg = Float32(cutlass.select_(tok < n_tok, sg, Float32(0.0)))
                 ws.append(w0)
                 ws.append(w1)
                 sg_dst = scale_base + Int64((soff + Int64(cq * 128)) * 2)
@@ -629,11 +570,6 @@ def _math_warps(st, codes, scales, gmax):
         tcgen05_fence(Tcgen05Fence.BEFORE_THREAD_SYNC)
         _warp_arrive(st, B_AFULL)
         tok = sblk * 128 + row
-        if cutlass.const_expr(st.lens is not None):
-            # a token past the valid prefix of its batch element: zero block scales, outside the maxima
-            live = tok < valid_len(st.lens, b, st.S)
-            sc0 = Float32(cutlass.select_(live, sc0, Float32(0.0)))
-            sc1 = Float32(cutlass.select_(live, sc1, Float32(0.0)))
         code_base, scale_base, row0 = _tile_outputs(st, codes, scales, rstride, kind, sblk, b, h)
         if tok < st.S:
             store_vector(
@@ -658,13 +594,11 @@ def _math_warps(st, codes, scales, gmax):
 # ------------------------------------------------------------------------------------------------ kernel
 @cute.jit
 def _qk_body(
-    tiled_mma, tma_q, tma_k, hadamard, uT, q4, k4, q_sfv, k_sfv, gmax, S, H, NB, ntiles, RANK, lens
+    tiled_mma, tma_q, tma_k, hadamard, uT, q4, k4, q_sfv, k_sfv, gmax, S, H, NB, ntiles, RANK
 ):
     """Run the Q'/K' pass of the CTA's share of the ntiles tiles: the setup, the role of the thread's warp, the release.
 
     * RANK: the directions of the basis uT [B, H, RANK, 128].
-    * lens: None, or the global address of the valid prefix lengths: the block scales of the tokens past the length of
-      their batch element are then zero and stay out of the maxima, and the CTAs share the live tiles (_live_tiles).
     """
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
@@ -711,10 +645,6 @@ def _qk_body(
     tm = Int32(cute.arch.load(sptr(Uint32, hold), Uint32))
 
     thr_mma = tiled_mma.get_slice(0)
-    t0_all, n_all, first, batch = t0, n, None, None
-    if cutlass.const_expr(lens is not None):
-        batch = ntiles // (nb2 * H)
-        n, first = _live_tiles(lens, S, H, batch, bidx, gdim)
     st = State(
         warp=warp,
         lane=lane,
@@ -734,13 +664,6 @@ def _qk_body(
         S=S,
         H=H,
         NB=NB,
-        # with lengths: n counts the live tiles of the CTA from the tile `first`, (t0_all, n_all) is its range of
-        # all tiles and B the batch size
-        lens=lens,
-        first=first,
-        t0_all=t0_all,
-        n_all=n_all,
-        B=batch,
         # trace-time constants
         RANK=RANK,
         ustage=ustage,
@@ -753,11 +676,7 @@ def _qk_body(
     )
     # One role per warp; the global addresses a role reads or writes are read from the tensors in its branch.
     if warp == 16:
-        _load_warp(
-            st,
-            Int64(uT.iterator.toint()),
-            (Int64(q_sfv.iterator.toint()), Int64(k_sfv.iterator.toint())),
-        )
+        _load_warp(st, Int64(uT.iterator.toint()))
     elif warp == 17:
         _mma_warp(st)
     elif warp >= 18:
@@ -784,30 +703,6 @@ def _qk_body(
         )
 
 
-@cute.jit
-def _live_tiles(lens, S, H, batch, bidx, gdim):
-    """With lengths: return (the number of live tiles of CTA bidx of gdim, its first one as the tile iterator). The
-    live tiles, in the order of all tiles, are the q and k tiles of the blocks that hold a valid token, in every head
-    of their batch element; the CTAs take contiguous ranges of them of the same size."""
-    total = Int32(0)
-    for b in cutlass.range(batch):
-        total = total + H * 2 * _blocks(lens, b, S)
-    l0 = (bidx * total) // gdim
-    n = ((bidx + 1) * total) // gdim - l0
-    # the batch element that holds live tile l0, and the live tiles before it
-    b = Int32(0)
-    before = Int32(0)
-    per_head = 2 * _blocks(lens, cutlass.min(b, batch - 1), S)
-    while (b < batch) & (l0 >= before + H * per_head):
-        before = before + H * per_head
-        b = b + 1
-        per_head = 2 * _blocks(lens, cutlass.min(b, batch - 1), S)
-    local = l0 - before
-    h = local // cutlass.max(per_head, Int32(1))
-    rem = local - h * per_head
-    return n, (rem & 1, rem >> 1, b * H + h, h, b)
-
-
 @cute.kernel
 def qk_kernel(
     tiled_mma: cute.TiledMma,
@@ -824,11 +719,8 @@ def qk_kernel(
     H: Int32,
     NB: Int32,
     ntiles: Int32,
-    lens: Int64,
     RANK: cutlass.Constexpr,
-    LENS: cutlass.Constexpr,
 ):
-    """Run the Q'/K' pass (_qk_body); with LENS the call has valid prefix lengths, int32 [B] at the address lens."""
     _qk_body(
         tiled_mma,
         tma_q,
@@ -845,5 +737,4 @@ def qk_kernel(
         NB,
         ntiles,
         RANK,
-        lens if LENS else None,
     )

@@ -1,14 +1,125 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# Modified by Comfy Kitchen.
+
 import cuda.bindings.driver as cuda
+import cutlass
 import cutlass.cute as cute
-from cutlass import Int32, Int64
+from cutlass import Int32
 
 from .geometry import NTHREADS, SK_OFF, SKSF_OFF, STAGE
 from .nvfp4pv.kernel import SMEM_BYTES, attn_kernel
 from .nvfp4pv.softmax import MIN_SCORE_LOG2
 from .nvfp4pv.v_pass import V_THREADS, basis_kernel, v_kernel
-from .prep.chain import make_host
+from .prep.basis import EIG_THREADS
+from .prep.encode import ENCODE_THREADS, encode_kernel
+from .prep.qk_pass import QK_THREADS, qk_kernel
 
-_prepare = make_host(basis_kernel, v_kernel, V_THREADS, 2, k_image=(SK_OFF, SKSF_OFF, STAGE))
+
+@cute.jit
+def _prepare(
+    q,
+    k,
+    v,
+    rows,
+    rotation,
+    q4,
+    image,
+    q_sf,
+    score,
+    v_scale,
+    basis,
+    vmax,
+    gmax,
+    provisional,
+    done,
+    spare,
+    qk_ctas,
+    v_ctas,
+    encode_ctas,
+    stream,
+    fused: cutlass.Constexpr,
+):
+    b, s, h, _ = q.shape
+    tiles = cute.ceil_div(s, 128)
+    bh = b * h
+    units = bh * tiles
+    pitch = h * 256
+    img = image.iterator.toint()
+    basis_kernel(
+        q.iterator.toint(),
+        k.iterator.toint(),
+        v.iterator.toint(),
+        rows.iterator.toint(),
+        rotation.iterator.toint(),
+        basis.iterator.toint(),
+        vmax.iterator.toint(),
+        done.iterator.toint(),
+        img,
+        v_scale.iterator.toint(),
+        b,
+        s,
+        h,
+        pitch,
+        pitch,
+        pitch,
+        tiles,
+        rows.shape[0],
+        bh,
+        spare,
+        fused,
+        None,
+        None,
+    ).launch(grid=(bh + spare, 1, 1), block=(EIG_THREADS, 1, 1), stream=stream)
+    if cutlass.const_expr(not fused):
+        v_kernel(
+            v.iterator.toint(),
+            vmax.iterator.toint(),
+            img,
+            v_scale.iterator.toint(),
+            s,
+            h,
+            pitch,
+            tiles,
+            spare,
+            units,
+            v_ctas,
+            None,
+        ).launch(grid=(v_ctas, 1, 1), block=(V_THREADS, 1, 1), stream=stream)
+    qk_kernel(
+        q.iterator.toint(),
+        k.iterator.toint(),
+        rotation.iterator.toint(),
+        basis.iterator.toint(),
+        q4.iterator.toint(),
+        img + SK_OFF,
+        provisional.iterator.toint(),
+        gmax.iterator.toint(),
+        b,
+        s,
+        h,
+        pitch,
+        pitch,
+        tiles,
+        2 * units,
+        qk_ctas,
+        None,
+        tile_pitch=STAGE,
+    ).launch(grid=(qk_ctas, 1, 1), block=(QK_THREADS, 1, 1), stream=stream)
+    encode_kernel(
+        provisional.iterator.toint(),
+        gmax.iterator.toint(),
+        q_sf.iterator.toint(),
+        img + SKSF_OFF,
+        score.iterator.toint(),
+        b,
+        h,
+        tiles,
+        qk_ctas,
+        Int32(MIN_SCORE_LOG2),
+        encode_ctas,
+        tile_pitch=STAGE,
+    ).launch(grid=(encode_ctas, 1, 1), block=(ENCODE_THREADS, 1, 1), stream=stream)
 
 
 @cute.jit
@@ -41,53 +152,32 @@ def deco(
     stream: cuda.CUstream,
 ):
     b, s, h, _ = q.shape
-    tiles = cute.ceil_div(s, 128)
-    units = b * h * tiles
-    pitch = h * 256
-    image_addr = image.iterator.toint()
     args = (
-        q.iterator.toint(),
-        k.iterator.toint(),
-        v.iterator.toint(),
-        rows.iterator.toint(),
-        rotation.iterator.toint(),
-        q4.iterator.toint(),
-        image_addr,
-        q_sf.iterator.toint(),
-        image_addr,
-        score.iterator.toint(),
-        image_addr,
-        v_scale.iterator.toint(),
-        Int64(0),
-        Int64(0),
-        basis.iterator.toint(),
-        vmax.iterator.toint(),
-        gmax.iterator.toint(),
-        provisional.iterator.toint(),
-        done.iterator.toint(),
-        Int64(0),
-        b,
-        s,
-        h,
-        pitch,
-        pitch,
-        pitch,
-        rows.shape[0],
-        tiles,
-        Int32(MIN_SCORE_LOG2),
+        q,
+        k,
+        v,
+        rows,
+        rotation,
+        q4,
+        image,
+        q_sf,
+        score,
+        v_scale,
+        basis,
+        vmax,
+        gmax,
+        provisional,
+        done,
         spare,
-        2 * units,
         qk_ctas,
-        units,
         v_ctas,
         encode_ctas,
-        Int32(0),
         stream,
     )
     if fused != 0:
-        _prepare(*args, True, False)
+        _prepare(*args, True)
     else:
-        _prepare(*args, False, False)
+        _prepare(*args, False)
 
     attn_kernel(
         q4.iterator,

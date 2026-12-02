@@ -5,7 +5,7 @@
 """V pass of the sm_120 NVFP4-PV kernel: V' = V minus its BF16 means of every 16 keys, in NVFP4 along the keys.
 
 * V' is in V's own 128 channels: E2M1 codes with one UE4M3 scale per channel and 16 keys, under the power-of-two
-  tensor scale v4_scale of max|v - vbar| / 2688; v_mean = vbar / v4_scale. All three go to the tile images (layout.py).
+  tensor scale v4_scale of max|v - vbar| / 2688; v_mean = vbar / v4_scale. All three go to the tile images.
 * The pass shares the basis launch (prep/basis.py): the launch's spare CTAs scan V for max|v - vbar| (the tensor
   scale is needed before any code is formed) and, when the launch has room for it, run the pass on the tiles a
   counter hands out (_vpass); v_kernel is the pass as its own launch otherwise.
@@ -20,7 +20,7 @@ from cutlass.utils import SmemAllocator
 from ...common.dsl import FPRoundingMode, SaturationMode, cvt_f32x2_to_f8x2
 from ...common.expmath import RN, bf16_f32, bf16x2, pow2_ceil, u2f
 from ...common.mem import gptr, load_vector, sptr, store_vector, valid_len
-from ...common.ptx import f32x8_to_e2m1x8
+from comfy_kitchen.backends.cuda.cute.ptx import f32x8_to_e2m1x8
 from ...constants import E2M1_MAX, E4M3_MAX, V_MEAN_HEADROOM
 from ..prep.basis import (
     EIG_THREADS,
@@ -37,8 +37,36 @@ from ..prep.basis import (
 )
 from ..ptx.nvfp4pv import e4m3_to_f32
 from ..ptx.shared import ld_global_nc_b32_hint_pred
-from ..geometry import STAGE, SV_OFF
-from .layout import key_tiles, mean_off, store_means, v_scale_off
+from ..geometry import STAGE, SVM_OFF, SVSF_OFF, SV_OFF
+from ...constants import key_tiles
+
+
+def v_scale_off(ch):
+    """Offset in a tile image of the 8 scale bytes of channel ch: half 8 (u & 1) of the vector of lane 4 g + t in
+    group u >> 1, ch = 32 u + 8 t + g."""
+    u = ch >> 5
+    r = ch & 31
+    return SVSF_OFF + 512 * (u >> 1) + 16 * (4 * (r & 7) + (r >> 3)) + 8 * (u & 1)
+
+
+def mean_off(row, chunk):
+    """Offset in a tile image of 16-byte chunk `chunk` of the v_mean row `row` of its tile pair."""
+    return SVM_OFF + row * 256 + ((chunk ^ (row & 7)) << 4)
+
+
+@cute.jit
+def store_means(img, tt, last, off, words):
+    """Store a thread's words of a v_mean row of tile tt (img: its image; off: their offset as a row of an even tile,
+    mean_off) with the rows of its pair: in the image of the odd tile, or in its own for the unpaired last tile `last`,
+    with zeros in the row of the missing tile."""
+    odd = tt & 1
+    pair = Int32(cutlass.select_((odd == 0) & (tt < last), Int32(STAGE), Int32(0)))
+    dst = img + (off + odd * (8 * 256) + pair)
+    store_vector(gptr(Uint32, dst, 4 * len(words)), words, cop="cs")
+    if (odd == 0) & (tt == last):
+        zeros = [Uint32(0)] * len(words)
+        store_vector(gptr(Uint32, dst + 8 * 256, 4 * len(words)), zeros, cop="cs")
+
 
 V_THREADS = 128
 

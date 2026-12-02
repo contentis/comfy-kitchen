@@ -23,7 +23,7 @@ from cutlass.utils import SmemAllocator
 from ...common.dsl import MMALayout, ldmatrix, nanosleep
 from ...common.expmath import bf16_f32, bf16x2, f2u, hash01, u2f, warp_max, warp_sum
 from ...common.mem import cp_async16, gptr, load_invariant, load_vector, sptr, store_vector, valid_len
-from ...common.state import State
+from types import SimpleNamespace as State
 from ...constants import INV_SQRT_HEAD_DIM
 from ..ptx.shared import ld_global_nc_b32_hint_pred, ld_shared_f32_v4_pred, mma_bf16
 

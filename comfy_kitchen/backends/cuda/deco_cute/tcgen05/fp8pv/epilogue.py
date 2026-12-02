@@ -16,7 +16,7 @@ from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32
 
 from ...common.mem import gptr, load_vector, sptr, store_vector
-from ...common.state import State
+from types import SimpleNamespace as State
 from ...constants import HEAD_DIM
 
 

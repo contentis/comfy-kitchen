@@ -17,7 +17,7 @@ Schedule:
     * Eight query warps of 16 rows keep Q', P, the scores and O in registers. The warps w and w + 4 form a pair and
       alternate their MMA bursts [QK(kt), PV(kt - 1), means] under a turn barrier, so that each warp runs its softmax
       while its partner issues MMAs.
-    * The key tiles come from the packed images of layout.py through a ring of NST = 4 shared-memory stages (K' and
+    * The key tiles come from the packed images written by the V and Q/K passes through a ring of NST = 4 shared-memory stages (K' and
       V' codes and scales) and two means slots (one per tile pair), filled by TMA bulk copies.
     * A full mbarrier per stage signals the landing, and an empty mbarrier with a release counter lets the last warp
       that leaves a stage refill it, so no warp waits for the others. The tile loop is unrolled over the four stages
@@ -40,7 +40,7 @@ from cutlass.cute.typing import Float32, Int32, Int64, Uint32
 
 from ...common.expmath import bf16x2, f2u, subnormal_scale, u2f
 from ...common.mem import gptr, load_invariant, load_vector, mbar_wait, sptr, store_vector, valid_len
-from ...common.state import State
+from types import SimpleNamespace as State
 from ..ptx.nvfp4pv import (
     atom_add_shared_u32_elect,
     barrier_turn,
@@ -49,7 +49,7 @@ from ..ptx.nvfp4pv import (
 )
 from ..ptx.shared import ldsm_b16_x4, ldsm_b16_x4_trans, mma_bf16, mma_nvf4
 from ..geometry import IMG_NOVM, SK_OFF, SKSF_OFF, STAGE, SV_OFF, SVM_OFF, SVSF_OFF
-from .layout import key_tiles
+from ...constants import key_tiles
 from .softmax import softmax_phase
 
 from ..geometry import NTHREADS, NWARPS, PART_BYTES, RECORD_BYTES

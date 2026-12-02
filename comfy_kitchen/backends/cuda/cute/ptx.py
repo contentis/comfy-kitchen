@@ -5,7 +5,7 @@
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.typing import Float32, Int32, Int64, Uint32
-from cutlass.cutlass_dsl import T
+from cutlass.cutlass_dsl import T, dsl_user_op
 
 # Per class of an operand or a result of asm: its register class in the constraint string and its IR type
 _REGISTER = {Int32: "r", Uint32: "r", Float32: "f", Int64: "l"}
@@ -70,3 +70,20 @@ def asm(text, operands=(), results=None, *, side_effects, loc=None, ip=None):
             for i, ((dtype, _), t) in enumerate(zip(outs, types, strict=True))
         ]
     return outs[0][0](value) if outs else None
+
+
+@dsl_user_op
+def f32x8_to_e2m1x8(y, *, loc=None, ip=None):
+    """Return a u32 word of four E2M1 code bytes from eight f32 (cvt.rn.satfinite.e2m1x2.f32 per pair: pair p in byte p,
+    element 2 p in the low nibble); no side effects."""
+    return asm(
+        "{ .reg .b8 b0, b1, b2, b3;\n"
+        " cvt.rn.satfinite.e2m1x2.f32 b0, $2, $1;\n cvt.rn.satfinite.e2m1x2.f32 b1, $4, $3;\n"
+        " cvt.rn.satfinite.e2m1x2.f32 b2, $6, $5;\n cvt.rn.satfinite.e2m1x2.f32 b3, $8, $7;\n"
+        " mov.b32 $0, {b0, b1, b2, b3}; }",
+        [f32(v) for v in y],
+        Uint32,
+        side_effects=False,
+        loc=loc,
+        ip=ip,
+    )

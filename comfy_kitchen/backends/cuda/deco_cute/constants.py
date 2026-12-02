@@ -21,7 +21,7 @@ QK_ROW_BYTES = 128  # a packed token row of Q' / K': room for 256 E2M1 codes, th
 
 
 def key_tiles(s: int) -> int:
-    return (s + KEY_TILE - 1) // KEY_TILE
+    return (s + KEY_TILE - 1) >> (KEY_TILE.bit_length() - 1)
 
 
 def qk_channels(rank: int) -> int:

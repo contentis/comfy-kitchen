@@ -21,9 +21,9 @@ import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint8, Uint16, Uint32
 from cutlass.utils import SmemAllocator
 
-from ...common.expmath import bf16x2, f2u, round_m3, warp_max
+from ...common.expmath import bf16x2, f2u, nvfp4_block_scale, warp_max
 from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector, valid_len
-from ...constants import E2M1_MAX, QK_CHANNELS, QK_SCALE_ATOMS, QPRE
+from ...constants import QK_CHANNELS, QK_SCALE_ATOMS, QPRE
 from ..ptx.shared import (
     e2m1x2_to_f32x2,
     f32x4_to_e2m1x4,
@@ -57,7 +57,7 @@ def _quant_block(x0: Float32, x1: Float32, x2: Float32, x3: Float32):
     am = cute.arch.fmax(Float32(0.0), am)
     am = cute.arch.fmax(am, cute.arch.shuffle_sync_bfly(am, offset=1))
     am = cute.arch.fmax(am, cute.arch.shuffle_sync_bfly(am, offset=2))
-    sc = round_m3(am * Float32(1.0 / E2M1_MAX))
+    sc = nvfp4_block_scale(am)
     inv = Float32(cutlass.select_(sc > Float32(1e-30), cute.arch.rcp_approx(sc), Float32(0.0)))
     cw = f32x4_to_e2m1x4(x0 * inv, x1 * inv, x2 * inv, x3 * inv)
     d0, d1 = e2m1x2_to_f32x2(cw & Uint32(0xFF))

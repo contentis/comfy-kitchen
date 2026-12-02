@@ -45,7 +45,7 @@ from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from ... import target
 from ...common.dsl import Tcgen05Fence, tcgen05_fence
 from ...common.mem import load_invariant
-from ...common.state import State
+from types import SimpleNamespace as State
 from ...constants import HEAD_DIM
 from .. import qk
 from ..ptx import ld_global_nc_f32

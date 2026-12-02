@@ -35,7 +35,7 @@ from ...common.mem import (
     store_vector,
     valid_len,
 )
-from ...common.state import State
+from types import SimpleNamespace as State
 from ...constants import INV_SQRT_HEAD_DIM
 from ..ptx import idesc_bf16, smem_desc_mn_sw128
 from ..tmem import ld_tmem_f32_x32_wait, tc_commit, tc_mma

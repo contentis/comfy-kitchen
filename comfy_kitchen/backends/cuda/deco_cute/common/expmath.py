@@ -18,7 +18,7 @@ from cutlass.cute.typing import (
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from .. import target
-from ..constants import E4M3_MAX, SUBNORMAL_ULPS
+from ..constants import E2M1_MAX, E4M3_MAX, SUBNORMAL_ULPS
 from .dsl import (
     FPRoundingMode,
     SaturationMode,
@@ -137,9 +137,9 @@ def qk_scale_product(q_scales, k_scales):
     )
 
 
-def round_m3(x):
-    """Return x (FP32, >= 0) rounded to 3 mantissa bits, nearest even, at any exponent."""
-    b = f2u(x)
+def nvfp4_block_scale(absmax):
+    """Round absmax / 6 to three mantissa bits, ties to even."""
+    b = f2u(absmax * Float32(1.0 / E2M1_MAX))
     b = b + Uint32(0x7FFFF) + ((b >> 20) & Uint32(1))
     return u2f(b & Uint32(0xFFF00000))
 
