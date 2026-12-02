@@ -1,12 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
-"""Work distribution of the attention kernel inside a launch (launch.py plans the two launches).
-
-TileScheduler       the static tile scheduler over (Q tile pair, head, batch)
-SplitTileScheduler  the split-KV scheduler: walks the KV pieces of the units of the last partial wave
-LiveTileScheduler   the live units of a main launch with valid prefix lengths, in the order of the static scheduler
-"""
+# Modified by Comfy Kitchen.
 
 import cutlass
 import cutlass.cute as cute

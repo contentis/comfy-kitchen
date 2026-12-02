@@ -1,8 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
-"""Constants of the DeCo-Attention kernels that the host code and the kernel families share. What one family alone
-uses (thread counts, ring depths, tilers, schedule constants) stays in its modules."""
+# Modified by Comfy Kitchen.
 
 # The releases of nvidia-cutlass-dsl the kernels are validated with
 VALIDATED_DSL_VERSIONS = ("4.8.0", "4.8.1")

@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
-"""E2M1 block quantizers of the preparation passes: NVFP4 blocks of 16 values with a UE4M3 scale."""
+# Modified by Comfy Kitchen.
 
 import cutlass.cute as cute
 from cutlass import Float32
@@ -14,7 +13,6 @@ _SIXTH = 0.16666667163372040
 
 
 def _mul2_list(x, s):
-    """Return [x_j * s], by packed FP32x2 multiplies."""
     out = []
     for j in range(0, len(x), 2):
         p = cute.arch.mul_packed_f32x2((x[j], x[j + 1]), (s, s))
@@ -23,7 +21,6 @@ def _mul2_list(x, s):
 
 
 def _absmax(x):
-    """Return max |x_j|, as a chain of maxima with the absolute values."""
     am = cute.math.absf(x[0])
     for j in range(1, len(x)):
         am = cute.arch.fmax(am, cute.math.absf(x[j]))

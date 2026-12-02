@@ -2,12 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Modified by Comfy Kitchen.
 
-"""Schedule constants of the tcgen05 attention kernel per compile target (target.arch_name()).
-
-What follows from an instruction a target has (the QK and PV MMA widths, the reducing TMEM load) is asked of
-deco_attention.target where it is used, not listed here.
-"""
-
 from typing import NamedTuple
 
 from ... import target
@@ -54,5 +48,4 @@ KV_STAGE = 3
 
 
 def tuning():
-    """Return the schedule constants of the current compile target."""
     return TUNING[target.arch_name()]

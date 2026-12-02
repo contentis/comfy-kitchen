@@ -2,11 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Modified by Comfy Kitchen.
 
-"""Host side that the preparation chains of the sm_120 kernels share: compile, launch sizes, scratch and the call.
-
-The chain of a kernel package is its host function (<kernel package>/prep.py): basis launch, V pass, Q'/K' pass, encode.
-"""
-
 from collections.abc import Callable
 
 import cuda.bindings.driver as cuda

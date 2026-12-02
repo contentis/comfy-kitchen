@@ -28,6 +28,7 @@ Deploy the shared library and its sibling `lib/` directory together. Install CK 
 Other CUDA providers can call `comfy_kitchen._build.tvm_ffi.export_cute` with their
 host function and argument descriptors. Use `<function>_sm<major><minor>` as the
 exported symbol, with optional `_<sm_count>` for device-specific schedules.
+Generic inline PTX helpers live in `comfy_kitchen.backends.cuda.cute.ptx`.
 
 ## DeCo provenance
 

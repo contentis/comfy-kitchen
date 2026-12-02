@@ -1,27 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
-"""Inline PTX of the sm_120 family that both of its kernel packages issue, or the preparation of Q and K (sm120/prep/).
-
-One of the three modules of the package, see its docstring. Sections:
-    MMA and descriptors                 mma.sync of BF16 and of block-scaled NVFP4 (kind::mxf4nvf4)
-    conversions and packed arithmetic   E2M1 conversions
-    memory access                       the predicated vector load of shared memory, ldmatrix, and the global loads
-                                        and the global store under an L2 cache policy
-"""
+# Modified by Comfy Kitchen.
 
 import struct
 
 from cutlass.cute.typing import Float32, Int32, Uint32
 from cutlass.cutlass_dsl import dsl_user_op
 
-from ...common.ptx import asm, f32, i32, i64, u32
+from comfy_kitchen.backends.cuda.cute.ptx import asm, f32, i32, i64, u32
 
 
 # -------------------------------------------------------------------------------- MMA and descriptors
 @dsl_user_op
 def mma_bf16(c, a, b, *, loc=None, ip=None):
-    """Return f32 D = A B + C by mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32; no side effects."""
     return asm(
         "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {$0, $1, $2, $3}, {$4, $5, $6, $7}, "
         "{$8, $9}, {$10, $11, $12, $13};",

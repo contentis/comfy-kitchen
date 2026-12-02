@@ -2,8 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Modified by Comfy Kitchen.
 
-"""CuTe compile targets and hardware traits for the in-tree DeCo kernels."""
-
 import functools
 
 from cutlass import Arch
@@ -22,7 +20,6 @@ def arch() -> Arch:
 
 
 def arch_name() -> str:
-    """Return the tcgen05 target name without its feature suffix."""
     return _NAMES[arch()]
 
 

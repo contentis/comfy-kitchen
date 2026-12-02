@@ -1,21 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
-"""Inline PTX that the NVFP4-PV kernel of the sm_120 family alone issues (sm120/nvfp4pv/).
-
-One of the three modules of the package, see its docstring. Sections:
-    barriers and waits                  the turn barrier of a warp pair
-    conversions and packed arithmetic   the E4M3 decoding, and the blocks of the softmax (nvfp4pv/softmax.py): anchor
-                                        update, rescale of O, block scales, landing with the sums of P
-    memory access                       predicated global loads, the atomic of the release count, TMA bulk copies
-"""
+# Modified by Comfy Kitchen.
 
 import math
 
 from cutlass.cute.typing import Float32, Int32
 from cutlass.cutlass_dsl import dsl_user_op
 
-from ...common.ptx import asm, f32, i32, i64, tied, u32
+from comfy_kitchen.backends.cuda.cute.ptx import asm, f32, i32, i64, tied, u32
 from ...constants import E4M3_MAX, RESCALE_THRESHOLD
 from .shared import f32_literal
 

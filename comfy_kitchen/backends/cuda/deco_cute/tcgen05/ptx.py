@@ -1,19 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
-"""Inline PTX that the tcgen05 family alone issues (B200, GB300, Rubin), through asm of common/ptx.py.
-
-The module docstring of common/ptx.py states the contract and the names of the wrappers. Here:
-    * the encodings of the shared-memory matrix descriptors and of the instruction descriptors;
-    * tcgen05.mma of kind::f8f6f4 with A in tensor memory and the means MMA of the attention;
-    * the bounded mbarrier wait of the Q/K pass and tcgen05.commit; E2M1 decoding and an opaque identity;
-    * the load of the score scale by the epilogue warpgroup of the attention.
-"""
+# Modified by Comfy Kitchen.
 
 from cutlass.cute.typing import Float32, Int32, Int64
 from cutlass.cutlass_dsl import dsl_user_op
 
-from ..common.ptx import asm, i32, i64, u32
+from comfy_kitchen.backends.cuda.cute.ptx import asm, i32, i64, u32
 
 
 # -------------------------------------------------------------------------------- MMA and descriptors

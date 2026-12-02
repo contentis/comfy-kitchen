@@ -1,11 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
-"""Arithmetic of the softmax, the epilogues and the preparations in CuTe DSL operations.
-
-The exp2 landing on the f32 subnormal grid, packing, scale helpers, float bit casts, tree and warp reductions, and the
-hashed start values of the eigensolvers. Inline-PTX arithmetic is in the PTX modules of common/ and of the families.
-"""
+# Modified by Comfy Kitchen.
 
 import cutlass
 import cutlass.cute as cute
@@ -113,13 +108,11 @@ def tree_sum(vals):
 
 @dsl_user_op
 def f2u(x, *, loc=None, ip=None):
-    """Return the bit pattern of the f32 x as a Uint32."""
     return Uint32(llvm.bitcast(T.i32(), Float32(x).ir_value(loc=loc, ip=ip), loc=loc, ip=ip))
 
 
 @dsl_user_op
 def u2f(x, *, loc=None, ip=None):
-    """Return the f32 with the bit pattern of the Uint32 x."""
     return Float32(llvm.bitcast(T.f32(), Uint32(x).ir_value(loc=loc, ip=ip), loc=loc, ip=ip))
 
 

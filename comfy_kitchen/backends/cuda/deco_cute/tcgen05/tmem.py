@@ -1,11 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
-"""Tensor memory and tensor core operations in CuTe DSL operations, the experimental primitives of common/dsl.py.
-
-tcgen05.ld and tcgen05.st of register values with their waits, tcgen05.mma and tcgen05.commit from an elected lane;
-the tcgen05 operations that are inline PTX are in tcgen05/ptx.py.
-"""
+# Modified by Comfy Kitchen.
 
 import cutlass
 import cutlass.cute as cute

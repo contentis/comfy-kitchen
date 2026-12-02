@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-
-"""Per-sample valid prefix lengths: the kernels of the family read the caller's int32 lengths [B] in place."""
+# Modified by Comfy Kitchen.
 
 import cutlass
 from cutlass import Int32, Int64
