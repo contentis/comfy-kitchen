@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Modified by Comfy Kitchen.
 
-"""The attention kernel of the tcgen05 targets (sm_100a, sm_103a, sm_107a), in a ping-pong schedule.
+"""The attention kernel of the tcgen05 targets (sm_100a, sm_103a), in a ping-pong schedule.
 
 NVFP4 Q'K' + FP8 P x E4M3 V with BF16 output. Persistent warp-specialized CTAs hold two 128-row Q tiles (one softmax
 warpgroup each) that share one physical S tile in TMEM, with independent FP8 P tiles and O accumulators.
@@ -13,8 +13,7 @@ Warp roles:
     warp 12          MMA warp: QK0, PV0, QK1, PV1 per KV tile (../qk.py, mma.py), K(i) and V(i-1) from one ring slot
     warp 13          load warp: the TMA loads of Q', K', V and the v_mean rows
     warp 14          store warp: the TMA stores of O
-    warp 15          idle (it hands its registers to the softmax warpgroups); with valid prefix lengths it stores the
-                     zero rows of the units no role runs (epilogue.py)
+    warp 15          idle (it hands its registers to the softmax warpgroups)
 Kernel object (PingPongAttention):
     __init__   configuration
     __call__   host-side setup of a launch: operand layouts, TMA atoms, the CTA's shared memory
@@ -60,9 +59,6 @@ from .sched import (
     NPARTS,
     PART,
     SLOT_BASE,
-    SPLIT_VALID_LEN,
-    VALID_LEN,
-    LiveTileScheduler,
     SplitTileSchedParams,
     SplitTileScheduler,
     TileSchedParams,
@@ -94,13 +90,8 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         cluster_m: int = 1,
         split: bool = False,
         pdl: bool = True,
-        lens: bool = False,
     ):
         self.sm_count = sm_count
-        # lens: the launch takes per-sample valid prefix lengths: a batch element of n valid tokens attends its first
-        # n keys, and its query rows from n on are zero in O. The roles run the live units (sched.py) over the KV
-        # tiles that hold a valid key; the idle warp stores the rows of the other units
-        self.lens = lens
         # split: only the tail units after n_full, each split along KV into n_parts pieces merged in the epilogue
         self.split = split
         # pdl: the split launch follows a main launch, so it launches as its programmatic dependent; without a main
@@ -113,8 +104,6 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         self.o_dtype = cutlass.BFloat16
         mma_tiler = (128, 128)
         tune = tuning.tuning()
-        # the roles of a main launch with lengths that read the lengths with loads of their own (_role_work)
-        self.own_loads = tune.lens_own_loads
         self.qk = qk.for_target(mma_tiler, rank)
         self.load_sleep_ns = tune.load_sleep_ns
         self.s_probe = tune.s_probe
@@ -146,7 +135,6 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         self.mma_warp_id = 12
         self.load_warp_id = 13
         self.store_warp_id = 14
-        self.idle_warp_id = 15
 
         self.threads_per_warp = 32
         self.warps_per_wg = 4
@@ -253,7 +241,6 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         split_o_addr: Int64,
         split_ml_addr: Int64,
         split_flag_addr: Int64,
-        lens_addr: Int64,
         stream: cuda.CUstream,
     ):
         dv = self.head_dim_v
@@ -468,9 +455,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
             v_smem_layout_staged,
             o_smem_layout_staged,
             self.tile_sched_params,
-            (split_o_addr, split_ml_addr, split_flag_addr, lens_addr, Int64(o_ptr.toint()))
-            if self.lens
-            else (split_o_addr, split_ml_addr, split_flag_addr),
+            (split_o_addr, split_ml_addr, split_flag_addr),
             vs_args,
         ).launch(
             grid=grid,
@@ -622,24 +607,12 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         """The shared storage as the calling role's own instance: its field pointers are derived in its branch."""
         return self.shared_storage(st.storage.base)
 
-    def _tile_scheduler(self, tile_sched_params, lens=None):
-        """Return the tile scheduler of this CTA; lens: None, or (address of the lengths, padded sequence length)."""
+    def _tile_scheduler(self, params):
+        block = cute.arch.block_idx()[0]
+        grid = cute.arch.grid_dim()
         if cutlass.const_expr(self.split):
-            # the work items of the split launch come after the n_full whole units of the main launch
-            return SplitTileScheduler(
-                tile_sched_params,
-                cute.arch.block_idx()[0] + tile_sched_params.n_full,
-                cute.arch.grid_dim(),
-                lens,
-            )
-        if cutlass.const_expr(lens is not None):
-            return LiveTileScheduler(
-                tile_sched_params,
-                cute.arch.block_idx()[0],
-                cute.arch.grid_dim(),
-                (*lens, self.cluster_shape_mn[0]),
-            ).start()
-        return TileScheduler(tile_sched_params, cute.arch.block_idx()[0], cute.arch.grid_dim())
+            return SplitTileScheduler(params, block + params.n_full, grid)
+        return TileScheduler(params, block, grid)
 
     @cute.kernel
     def kernel(
@@ -672,7 +645,6 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         tidx, _, _ = cute.arch.thread_idx()
         split_scratch = split_args[:3]
-        lens_addr, o_addr = split_args[3:] if self.lens else (None, None)
         if cutlass.const_expr(not self.split):
             # nothing in the dependent KV-split launch reads this launch's output: release it right away
             cute.arch.griddepcontrol_launch_dependents()
@@ -743,10 +715,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
             pv_thr_mma.partition_shape_C(self.pv_mma_tiler[:2])
         ).layout
 
-        if cutlass.const_expr(self.lens):
-            tile_sched = self._tile_scheduler(tile_sched_params, (lens_addr, mK_kdl.shape[0]))
-        else:
-            tile_sched = self._tile_scheduler(tile_sched_params)
+        tile_sched = self._tile_scheduler(tile_sched_params)
         work_tile = tile_sched.get_current_work()
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
         # TMEM: the allocator warp allocates, then every warp of the CTA passes one barrier at this common PC
@@ -813,13 +782,9 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         )
 
         # The four role warps form one warpgroup, which hands its registers to the softmax warpgroups with one
-        # setmaxnreg that all its warps execute (the instruction is warpgroup-uniform). The idle warp does nothing
-        # else, save the zero rows of a padded call.
+        # setmaxnreg that all its warps execute (the instruction is warpgroup-uniform).
         if warp_idx >= self.mma_warp_id:
             cute.arch.setmaxregister_decrease(self.num_regs_other)
-        if warp_idx == self.idle_warp_id:
-            if cutlass.const_expr(self.lens):
-                self.zero_rows(tile_sched_params, lens_addr, o_addr, seqlen_k, tidx)
         if warp_idx == self.load_warp_id:
             self._run_load_warp(st)
         if warp_idx == self.mma_warp_id:
@@ -830,7 +795,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
                 tma_atom_o,
                 sO,
                 pipes.epi_store_consumer,
-                self._role_work("store", tile_sched, work_tile),
+                (tile_sched, work_tile),
                 split_scratch[3] if cutlass.const_expr(self.split) else None,
             )
         if warp_idx < self.epilogue_warp_ids[0]:
@@ -842,7 +807,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
             cute.arch.setmaxregister_decrease(self.num_regs_epilogue)
             epi = self._epilogue_operands(st)
             epi_pipes = pipes.epilogue
-            epi_sched, epi_work = self._role_work("epilogue", tile_sched, work_tile)
+            epi_sched, epi_work = tile_sched, work_tile
             while epi_work.is_valid_tile:
                 epi_pipes = self._epilogue_work_tile(st, epi, epi_pipes, epi_work)
                 epi_sched.advance_to_next_work()
@@ -859,7 +824,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
     def _run_load_warp(self, st):
         """Run the load warp (load.py) with its operands from the state."""
         storage = self._role_storage(st)
-        tile_sched, work_tile = self._role_work("load", st.tile_sched, st.work_tile)
+        tile_sched, work_tile = st.tile_sched, st.work_tile
         self.load_warp(
             (
                 st.tma_atom_q,
@@ -929,7 +894,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
                 pipes.p0_mma_consumer,
                 pipes.p1_mma_consumer,
             ),
-            self._role_work("mma", st.tile_sched, st.work_tile),
+            (st.tile_sched, st.work_tile),
             st.n_kv_tiles,
             st.tidx,
         )
@@ -986,7 +951,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
             pipeline_args=(mma_si_consumer, si_epi_producer, pi_mma_producer),
             qk_thr_mma=st.qk_thr_mma,
             value_args=(st.seqlen_k, st.n_kv_tiles, score_scale),
-            sched_args=self._role_work("softmax", st.tile_sched, st.work_tile),
+            sched_args=(st.tile_sched, st.work_tile),
             vs_row=vs_row,
         )
 
@@ -1017,11 +982,6 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
     def _epilogue_work_tile(self, st, epi, epi_pipes, work_tile):
         """Run the epilogue of both O tiles of a work tile (epilogue.py); return epi_pipes as they are after it."""
         s0_epi_consumer, s1_epi_consumer, mma_epi_consumer, epi_store_producer = epi_pipes
-        # with lengths: the rows of the work tile's 256 below the length of its batch element; the epilogue stores
-        # the rows after them as zeros
-        live_rows = None
-        if cutlass.const_expr(self.lens):
-            live_rows = self.valid_keys(work_tile) - work_tile.tile_idx[0] * self.cta_tiler[0]
         if cutlass.const_expr(self.split):
             # both O tiles in one pass: publish first, then merge (the two merges run on different SMs)
             s0_epi_consumer, s1_epi_consumer, mma_epi_consumer, epi_store_producer = (
@@ -1038,7 +998,6 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
                     tuple(work_tile.tile_idx[i] for i in (PART, NPARTS, SLOT_BASE)),
                     st.split_args,
                     epi.score_scale,
-                    live_rows,
                 )
             )
         else:
@@ -1049,7 +1008,6 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
                 (s0_epi_consumer, mma_epi_consumer, epi_store_producer),
                 epi.scale_output,
                 0,
-                live_rows,
             )
             s1_epi_consumer, mma_epi_consumer, epi_store_producer = self.epilogue_tile(
                 st.pv_thr_mma,
@@ -1057,28 +1015,11 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
                 (s1_epi_consumer, mma_epi_consumer, epi_store_producer),
                 epi.scale_output,
                 1,
-                live_rows,
             )
         return s0_epi_consumer, s1_epi_consumer, mma_epi_consumer, epi_store_producer
-
-    def _role_work(self, role, tile_sched, work_tile):
-        """Return the scheduler and the first work of a warp role: those of the CTA, or a scheduler of its own."""
-        # the roles of own_loads in a main launch with lengths: a scheduler at the same work with loads of its own
-        if self.lens and not self.split and role in self.own_loads:
-            tile_sched = tile_sched.own_loads()
-            work_tile = tile_sched.get_current_work()
-        return tile_sched, work_tile
 
     def kv_range(self, work_tile, n_kv_tiles):
         """Return (first KV tile, KV tile count) of a work item: the whole row, or one KV piece of a split unit."""
         if cutlass.const_expr(self.split):
             return work_tile.tile_idx[KV_BEGIN], work_tile.tile_idx[KV_TILES]
-        # with lengths the row ends with the KV tile that holds the last valid key of the batch element (and so does
-        # the last live piece of a split unit: sched.py)
-        if cutlass.const_expr(self.lens):
-            return 0, cute.ceil_div(self.valid_keys(work_tile), self.qk_mma_tiler[1])
         return 0, n_kv_tiles
-
-    def valid_keys(self, work_tile):
-        """Return the valid prefix length of the batch element of a work item of a launch with lengths."""
-        return work_tile.tile_idx[SPLIT_VALID_LEN if self.split else VALID_LEN]

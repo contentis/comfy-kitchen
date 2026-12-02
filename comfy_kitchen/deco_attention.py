@@ -58,30 +58,6 @@ def _sm12x(device):
     return torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
 
 
-def _buffers(q, b, s, h):
-    # Argument order of the upstream preparation host. Its Q/K rows hold packed E2M1 bytes.
-    tiles = (s + 127) // 128
-    sf_shape = (b, h, tiles, 3, 512)
-
-    def empty(shape, dtype):
-        return q.new_empty(shape, dtype=dtype)
-
-    return (
-        empty((b, s, h, 128), torch.uint8),
-        empty((b, s, h, 128), torch.uint8),
-        empty(sf_shape, torch.uint8),
-        empty(sf_shape, torch.uint8),
-        empty((1,), torch.float32),
-        empty((b, s, h, 128), torch.float8_e4m3fn),
-        empty((b, h, tiles, 128), torch.bfloat16),
-        empty((1,), torch.float32),
-        empty((8,), torch.float32),
-        empty((b, h, 32, 128), torch.float32),
-        empty(sf_shape, torch.bfloat16),
-        empty(sf_shape, torch.bfloat16),
-    )
-
-
 def _valid_inputs(q, k, v):
     return (
         q.is_cuda
@@ -138,21 +114,10 @@ def _deco(
         out = q.new_empty((b, s, h, d))
         sms = torch.cuda.get_device_properties(q.device).multi_processor_count
         if _sm12x(q.device):
-            from .backends.cuda.deco_cute.sm120.runtime import run as run_sm12x
-
-            run_sm12x(run, inputs, rows, rotation, out, sms)
-            return out.transpose(1, 2)
-        # Upstream splits the last partial persistent wave when there are at least four
-        # KV tiles per piece. Only its arrival counters require initialization.
-        units = ((s + 255) // 256) * b * h
-        tail = units % sms
-        parts = max(1, min(sms // tail, ((s + 127) // 128) // 4)) if tail else 1
-        full = units - tail if parts > 1 else units
-        slots = (units - full) * parts * 2
-        scratch = q.new_empty((max(1, slots * (128 * 128 + 256 + 1)),), dtype=torch.float32)
-        if slots:
-            scratch[-slots:].zero_()
-        run(*inputs, rows, rotation, *_buffers(q, b, s, h), out, scratch, full, parts, slots)
+            from .backends.cuda.deco_cute.sm120.runtime import run as launch
+        else:
+            from .backends.cuda.deco_cute.tcgen05.runtime import run as launch
+        launch(run, inputs, rows, rotation, out, sms)
         return out.transpose(1, 2)
 
 

@@ -417,13 +417,7 @@ class SoftmaxRole:
             kv_begin, n_local = self.kv_range(work_tile, n_kv_tiles)
             n_unmasked = n_local
             mask_len = seqlen_k
-            if cutlass.const_expr(self.lens):
-                # the keys of the batch element end at its length: the last KV tile of the work masks when it holds
-                # keys from the length on
-                mask_len = self.valid_keys(work_tile)
-                if (kv_begin + n_local) * self.qk_mma_tiler[1] > mask_len:
-                    n_unmasked = n_local - 1
-            elif cutlass.const_expr(self.split):
+            if cutlass.const_expr(self.split):
                 # only the piece holding the last KV tile masks
                 if seqlen_k % self.qk_mma_tiler[1] != 0:
                     if kv_begin + n_local == n_kv_tiles:

@@ -9,59 +9,47 @@ from comfy_kitchen._build.tvm_ffi import export_cute
 def _make_entry(sms, sm12x):
     import cutlass
     import cutlass.cute as cute
+    import torch
 
-    # All extents and outer strides are dynamic. Channels and the innermost stride are dense.
-    def tensor(dtype, rank):
+    dtype_map = {
+        torch.bfloat16: cutlass.BFloat16,
+        torch.uint8: cutlass.Uint8,
+        torch.int32: cutlass.Int32,
+        torch.float32: cutlass.Float32,
+        torch.float8_e4m3fn: cutlass.Float8E4M3FN,
+    }
+
+    def descriptor(shape, dtype):
+        rank = len(shape)
         return cute.runtime.make_fake_tensor(
-            dtype,
+            dtype_map[dtype],
             tuple(cute.sym_int() for _ in range(rank)),
             stride=(*[cute.sym_int() for _ in range(rank - 1)], 1),
             assumed_align=16,
         )
 
-    bf, u8, fp32 = cutlass.BFloat16, cutlass.Uint8, cutlass.Float32
+    # Only the rank and dtype of the workspace descriptors are static.
+    b, s, h = 1, 128, 1
+    tensor = ((b, s, h, 128), torch.bfloat16)
+    inputs = (tensor,) * 3 + (((1,), torch.int32), ((128, 128), torch.bfloat16))
     if sm12x:
+        from .sm120.geometry import launch_plan
         from .sm120.host import deco
+        from .sm120.runtime import workspace
 
-        descriptors = [(bf, 4)] * 3 + [
-            (cutlass.Int32, 1),
-            (bf, 2),
-            (u8, 4),
-            (u8, 5),
-            (u8, 1),
-            (fp32, 1),
-            (fp32, 1),
-            (bf, 1),
-            (fp32, 1),
-            (fp32, 1),
-            (bf, 1),
-            (cutlass.Int32, 1),
-            (u8, 1),
-            (bf, 4),
-        ]
-        return deco, [*(tensor(*arg) for arg in descriptors), *([cutlass.Int32(1)] * 8)]
+        plan = launch_plan(b, s, h, sms)
+        buffers = (*workspace(b, s, h, plan), tensor)
+        entry, scalar_count = deco, len(plan)
+    else:
+        from .host import make_host
+        from .tcgen05.runtime import workspace
 
-    from .host import make_host
+        buffers = (*workspace(b, s, h), tensor, ((1,), torch.float32))
+        entry, scalar_count = make_host(sms), 3
 
-    args = [(bf, 4)] * 3 + [
-        (cutlass.Int32, 1),
-        (bf, 2),
-        (u8, 4),
-        (u8, 4),
-        (u8, 5),
-        (u8, 5),
-        (fp32, 1),
-        (cutlass.Float8E4M3FN, 4),
-        (bf, 4),
-        (fp32, 1),
-        (fp32, 1),
-        (fp32, 4),
-        (bf, 5),
-        (bf, 5),
-        (bf, 4),
-        (fp32, 1),
-    ]
-    return make_host(sms), [*(tensor(*arg) for arg in args), *([cutlass.Int32(1)] * 3)]
+    args = [descriptor(shape, dtype) for shape, dtype in (*inputs, *buffers)]
+    args.extend(cutlass.Int32(1) for _ in range(scalar_count))
+    return entry, args
 
 
 def build(root, objects_only):

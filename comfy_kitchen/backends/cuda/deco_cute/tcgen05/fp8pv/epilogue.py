@@ -18,8 +18,6 @@ from cutlass.cute.typing import Float32, Int32, Int64, Uint32
 from ...common.mem import gptr, load_vector, sptr, store_vector
 from ...common.state import State
 from ...constants import HEAD_DIM
-from ..valid_len import valid_len
-from .sched import PART
 
 
 class EpilogueRole:
@@ -73,12 +71,7 @@ class EpilogueRole:
         cute.copy(ep.tiled_tmem_load, src, tTMrO)
         return tTMrO, dst, coords
 
-    def _stage_chunk(self, ep, tTMrO, dst, stage, live_rows):
-        """Stage a chunk of O tile `stage` as BF16 in dst; with lengths, zeros in the rows from live_rows on."""
-        if live_rows is not None:
-            live = stage * 128 + ep.thread_idx < live_rows
-            for j in range(cute.size(tTMrO)):
-                tTMrO[j] = cutlass.select_(live, tTMrO[j], Float32(0.0))
+    def _stage_chunk(self, ep, tTMrO, dst):
         tDMrO = cute.make_rmem_tensor(tTMrO.shape, self.o_dtype)
         o_vec = tTMrO.load()
         tDMrO.store(o_vec.to(self.o_dtype))
@@ -94,7 +87,6 @@ class EpilogueRole:
         split_info,
         split_args,
         score_scale,
-        live_rows=None,
     ):
         """Split launch epilogue for both O tiles of a KV piece: all publishes, then the merges.
 
@@ -227,7 +219,7 @@ class EpilogueRole:
                         )
                         for jj in cutlass.range_constexpr(cute.size(tTMrO)):
                             tTMrO[jj] = tTMrO[jj] + s_a * vals_a[jj] + s_b * vals_b[jj]
-                    self._stage_chunk(ep, tTMrO, dst, stage, live_rows)
+                    self._stage_chunk(ep, tTMrO, dst)
         cute.arch.fence_view_async_shared()
         o0_handle.release()
         o1_handle.release()
@@ -262,9 +254,7 @@ class EpilogueRole:
         return tTMrS[0]
 
     @cute.jit
-    def epilogue_tile(
-        self, thr_mma, tensor_args, pipeline_args, scale_output, stage: int, live_rows=None
-    ):
+    def epilogue_tile(self, thr_mma, tensor_args, pipeline_args, scale_output, stage: int):
         """Main launch epilogue of O tile `stage`: O times v_scale over the row sum, as BF16 into its staging tile."""
         tOtO, dest_O = tensor_args
         si_epi_consumer, mma_epi_consumer, epi_store_producer = pipeline_args
@@ -286,7 +276,7 @@ class EpilogueRole:
                 tTMrO[j], tTMrO[j + 1] = cute.arch.mul_packed_f32x2(
                     (tTMrO[j], tTMrO[j + 1]), (scale, scale)
                 )
-            self._stage_chunk(ep, tTMrO, dst, stage, live_rows)
+            self._stage_chunk(ep, tTMrO, dst)
         cute.arch.fence_view_async_shared()
         oi_handle.release()
         oi_final_handle.commit()
@@ -331,38 +321,3 @@ class EpilogueRole:
             tile_sched.advance_to_next_work()
             work_tile = tile_sched.get_current_work()
         cute.arch.cp_async_bulk_wait_group(0, read=False)
-
-    @cute.jit
-    def zero_rows(self, tile_sched_params, lens_addr, o_addr, seqlen, tidx):
-        """The idle warp of a launch with valid prefix lengths: zeros in the O rows of the units that no role runs.
-
-        * Those units have no query row below the length of their batch element (with CTA pairs: their pair has none).
-        * The warp walks the units of the CTA's share of the static schedule (in the split launch the work of the
-          CTA, where the first piece of a unit stores its rows); each thread stores its share of the 16-byte chunks.
-        """
-        lane = tidx % self.threads_per_warp
-        heads = tile_sched_params.problem_shape_mhb[1]
-        group = self.cluster_shape_mn[0]
-        sched = self._tile_scheduler(tile_sched_params)
-        work = sched.get_current_work()
-        z = Int32(0)
-        while work.is_valid_tile:
-            m = work.tile_idx[0]
-            h, b = work.tile_idx[2]
-            no_row = (m - m % group) * self.cta_tiler[0] >= valid_len(lens_addr, b, seqlen)
-            if cutlass.const_expr(self.split):
-                no_row = no_row & (work.tile_idx[PART] == 0)
-            if no_row:
-                row0 = m * self.cta_tiler[0]
-                rows = cutlass.min(Int32(self.cta_tiler[0]), seqlen - row0)
-                row_bytes = Int64(heads) * Int64(2 * HEAD_DIM)
-                base = (
-                    Int64(o_addr)
-                    + (Int64(b) * Int64(seqlen) + Int64(row0)) * row_bytes
-                    + Int64(h) * Int64(2 * HEAD_DIM)
-                )
-                for c in cutlass.range(lane, rows * 16, self.threads_per_warp, unroll=1):
-                    dst = base + Int64(c >> 4) * row_bytes + Int64((c & 15) * 16)
-                    store_vector(gptr(Int32, dst, 16), (z, z, z, z))
-            sched.advance_to_next_work()
-            work = sched.get_current_work()

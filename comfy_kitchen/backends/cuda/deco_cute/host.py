@@ -98,7 +98,7 @@ def make_host(sms):
             vs.iterator.toint(),
             full,
         )
-        whole = (Int32(1), Int64(0), Int64(0), Int64(0), Int64(0), stream)
+        whole = (Int32(1), Int64(0), Int64(0), Int64(0), stream)
         if full > 0:
             if (
                 (cute.ceil_div(s, 256) % 2 == 0)
@@ -112,6 +112,6 @@ def make_host(sms):
             base = scratch.iterator.toint()
             ml = base + Int64(slots) * (128 * 128 * 4)
             flags = ml + Int64(slots) * (256 * 4)
-            split(*args, parts, base, ml, flags, Int64(0), stream)
+            split(*args, parts, base, ml, flags, stream)
 
     return deco

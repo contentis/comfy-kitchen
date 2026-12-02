@@ -20,9 +20,6 @@ class Tuning(NamedTuple):
     # The softmax step does the bookkeeping of a means batch (block-sum read-back, zeroing, A-operand store, row-sum
     # add) in one branch on the step after the batch ended.
     vs_batched: bool
-    # The warp roles (among load, mma, softmax, epilogue, store) that read the valid prefix lengths with loads of their
-    # own in a main launch with lengths (kernel.py, _role_work); the others read them as data that no thread writes.
-    lens_own_loads: tuple[str, ...]
 
 
 TUNING = {
@@ -31,14 +28,12 @@ TUNING = {
         s_probe=False,
         rescale_loop=True,
         vs_batched=False,
-        lens_own_loads=("load", "mma"),
     ),
     "sm_103": Tuning(
         load_sleep_ns=0,
         s_probe=True,
         rescale_loop=False,
         vs_batched=False,
-        lens_own_loads=("mma", "softmax", "epilogue", "store"),
     ),
 }
 
