@@ -1,11 +1,11 @@
-"""Build-time adapter for the pinned TensorRT-LLM DeCo kernel sources."""
+"""Build-time adapter for the in-tree CuTe DSL DeCo kernels."""
 
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, Int64
-from deco_attention.tcgen05.fp8pv import prep
-from deco_attention.tcgen05.fp8pv.kernel import PingPongAttention
+from .tcgen05.fp8pv import prep
+from .tcgen05.fp8pv.kernel import PingPongAttention
 
 
 def make_host(sms):

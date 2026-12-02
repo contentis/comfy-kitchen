@@ -22,27 +22,21 @@ The tag describes the host OS and CPU. The prototype uses the plain Linux tag; a
 
 ## Build and deploy
 
-Use a native Linux build host with CUDA 13, PyTorch, CuTe DSL 4.8.1 (CUDA 13 libraries), apache-tvm-ffi 0.1.16, and a C linker. From the CK checkout, with a sibling TensorRT-LLM clone:
-
-```bash
-git -C ../TensorRT-LLM fetch origin refs/pull/22614/head
-git -C ../TensorRT-LLM worktree add --detach ../trt-deco 6b529341af77f98e9c796510b03f0cdf7cf38128
-DECO_SOURCE=../trt-deco/tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/blackwell/deco_attention
-```
+Use a native Linux build host with CUDA 13, PyTorch, CuTe DSL 4.8.1 (CUDA 13 libraries), apache-tvm-ffi 0.1.16, and a C linker. Run from the CK checkout.
 
 1. On each GPU build worker, expose the intended B200 or B300 as device zero. CuTe queries that GPU’s shared-memory capacity during tracing; the persistent schedule specializes on its SM count. Save the object from each worker:
 
    ```bash
-   python tools/tvm_ffi/build_deco.py --source "$DECO_SOURCE" --objects-only --output objects
+   python -m comfy_kitchen.backends.cuda.deco_cute.build --objects-only --output objects
    ```
 
 2. Collect the objects for **one host platform** and link once using the same pinned toolchain:
 
    ```bash
-   python tools/tvm_ffi/export_module.py --name deco_attention_v1 --output bundle objects/*.o
+   python -m comfy_kitchen._build.tvm_ffi --name deco_attention_v1 --output bundle objects/*.o
    ```
 
-   For a single target, `build_deco.py --source "$DECO_SOURCE" --output bundle` combines both steps. CI can reuse the resulting bundle across compatible Python wheel jobs. Repeat the host build for a different CPU or OS. This prototype does not publish artifacts from release CI.
+   For a single target, `python -m comfy_kitchen.backends.cuda.deco_cute.build --output bundle` combines both steps. CI can reuse the resulting bundle across compatible Python wheel jobs. Repeat the host build for a different CPU or OS. This prototype does not publish artifacts from release CI.
 
 3. Install CK with the `tvm-ffi` extra alongside CUDA PyTorch. Deploy the whole trusted bundle and set its path **before** importing CK:
 
@@ -69,3 +63,8 @@ DECO_SOURCE=../trt-deco/tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/blackwel
 The loader prefers the exact SM-count variant, then the architecture-wide variant. If neither exists, registry dispatch can fall back to eager. Missing optional bundles also preserve eager execution. Errors loading an installed module or running a selected function propagate. A process retains loaded modules and resolved symbols per device. Warm up eagerly before CUDA graph capture.
 
 `ck.disable_backend("cuda")` disables the accelerated route. `ck.use_backend("eager")` selects PyTorch. DeCo’s public API, optional token tags, shape checks and short-sequence routing are independent of the packaging.
+
+
+## Kernel provenance
+
+The vendored CuTe DSL kernels and helpers come from [TensorRT-LLM DeCo PR #22614](https://github.com/NVIDIA/TensorRT-LLM/pull/22614), revision `6b529341af77f98e9c796510b03f0cdf7cf38128`, under Apache-2.0. This copy includes the tcgen05 FP8-PV implementation. CK supplies the host launch and build entry points. The vendored package initializers were reduced to avoid importing the upstream API, and the runtime helper uses Python logging. The upstream GPU kernel bodies are unchanged.
