@@ -1,4 +1,5 @@
 __all__ = [
+    "deco_attention",
     "adaln",
     "rms_gated_residual",
     "fp16_conv3d",
@@ -74,6 +75,7 @@ from comfy_kitchen.constraints import (
     with_out_param,
     with_w4a8_packed_storage,
 )
+from comfy_kitchen.deco_attention import _torch_deco as deco_attention
 from comfy_kitchen.registry import registry
 
 from .adaln import adaln, rms_adaln
@@ -708,6 +710,7 @@ def _build_constraints() -> dict:
         if name in out:
             out[name + "_out"] = with_out_param(out[name])
     out["w4a8_packed_linear"] = with_w4a8_packed_storage(out["w4a8_int8_linear"])
+    out["deco_attention"] = FunctionConstraints()
     return out
 
 

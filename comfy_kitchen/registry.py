@@ -22,7 +22,7 @@ class BackendRegistry:
         self._backends = {}  # {name: backend_module}
         self._capabilities = {}  # {name: set of function names}
         self._constraints = {}  # {(backend_name, func_name): FunctionConstraints}
-        self._priority = ["ascend", "cuda", "triton", "eager"]
+        self._priority = ["ascend", "cuda", "tvm_ffi", "triton", "eager"]
         self._disabled = set()  # Manually disabled backends
         self._unavailable = {}  # {name: error_message} for failed backends
         self._lock = threading.Lock()
@@ -207,11 +207,13 @@ class BackendRegistry:
             elif validate:
                 result = self.validate_backend_for_call(override, func_name, kwargs)
                 if result.success:
-                    logger.debug("Backend %s selected for %s (override)", override, func_name)
+                    if not torch.compiler.is_compiling():
+                        logger.debug("Backend %s selected for %s (override)", override, func_name)
                     return override
                 failures[override] = f"{result.failed_param}: {result.failure_reason}"
             else:
-                logger.debug("Backend %s selected for %s (override)", override, func_name)
+                if not torch.compiler.is_compiling():
+                    logger.debug("Backend %s selected for %s (override)", override, func_name)
                 return override
 
         # Try backends in priority order
@@ -227,7 +229,8 @@ class BackendRegistry:
                     failures[backend_name] = f"{result.failed_param}: {result.failure_reason}"
                     continue
 
-            logger.debug("Backend %s selected for %s", backend_name, func_name)
+            if not torch.compiler.is_compiling():
+                logger.debug("Backend %s selected for %s", backend_name, func_name)
             return backend_name
 
         raise NoCapableBackendError(func_name, failures)

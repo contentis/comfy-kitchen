@@ -73,3 +73,47 @@ def test_short_sequence_routes_to_torch():
     q = torch.randn((1, 4, 4352, 128), device="cuda", dtype=torch.bfloat16)
     expected = functional.scaled_dot_product_attention(q, q, q)
     assert torch.equal(ck.deco_attention(q, q, q), expected)
+
+
+def test_artifact_prefers_sku_and_accepts_architecture(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    device = torch.device("cuda:1")
+    monkeypatch.setenv("COMFY_KITCHEN_TVM_FFI_DIR", str(tmp_path))
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    def properties(selected):
+        assert selected == device
+        return SimpleNamespace(major=12, minor=0, multi_processor_count=84)
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
+    monkeypatch.setattr(_tvm_ffi, "find_spec", lambda _: True)
+    prefix = f"{_tvm_ffi.sys.platform}-{_tvm_ffi.platform.machine()}-sm120"
+    generic = tmp_path / prefix / "sample.so"
+    specific = tmp_path / f"{prefix}-84" / "sample.so"
+    generic.parent.mkdir()
+    specific.parent.mkdir()
+    generic.touch()
+    assert _tvm_ffi.artifact.__wrapped__("sample", device) == generic
+    specific.touch()
+    assert _tvm_ffi.artifact.__wrapped__("sample", device) == specific
+    assert _tvm_ffi.artifact.__wrapped__("missing", device) is None
+
+
+def test_backend_controls():
+    info = ck.list_backends()["tvm_ffi"]
+    if not info["available"] or not torch.cuda.is_available():
+        pytest.skip("optional backend unavailable")
+    assert "deco_attention" in info["capabilities"]
+    device = torch.device("cuda", torch.cuda.current_device())
+    if _tvm_ffi.artifact("deco_fp4_fp8_v1", device) is None:
+        pytest.skip("DeCo module required")
+    q = torch.randn((1, 3, 9217, 128), device=device, dtype=torch.bfloat16)
+    with ck.use_backend("eager"):
+        expected = ck.deco_attention(q, q, q)
+    with ck.use_backend("tvm_ffi"):
+        accelerated = ck.deco_attention(q, q, q)
+    assert not torch.equal(accelerated, expected)
+    ck.disable_backend("tvm_ffi")
+    assert torch.equal(ck.deco_attention(q, q, q), expected)

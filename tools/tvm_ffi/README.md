@@ -28,6 +28,26 @@ Integer tags of shape [N] or [1,N] control basis sampling. Zero denotes video/im
 
 ## Adding a provider
 
-Keep the PyTorch schema, FakeTensor implementation, allocation, input guards and fallback with the operator. Export a versioned shared object using `export_module`, discover it with `_tvm_ffi.artifact`, and resolve its callable with `_tvm_ffi.function` inside the input's device guard. Bump the filename version when the argument contract changes. The common loader retains modules per device and resolves symbols lazily. Loader and launch errors on a selected artifact propagate to the caller.
+A provider has three integration points.
+
+1. **Build.** Give the exported function a stable symbol and the module a versioned filename. Export the compiled host function for each supported CUDA target on a compatible build host. The host function can launch one kernel or a whole chain on PyTorch's current stream.
+
+   ```python
+   export_module(compiled, "forward", target_dir / "my_op_v1.so")
+   ```
+
+2. **Register.** Expose the operator implementation in `comfy_kitchen.backends.tvm_ffi` and add it to that backend's existing capability map. Its CK `FunctionConstraints` rule checks the inputs and calls `_tvm_ffi.available("my_op_v1", x.device)`. The public operator selects an implementation with `registry.get_implementation`. Existing eager/CUDA implementations can participate in the same dispatch. Operators with an existing PyTorch schema and fake kernel can reuse them.
+3. **Invoke.** In the implementation, allocate the output/workspace under CK's allocation context as appropriate, enter the input device guard, and invoke the symbol with tensors and runtime scalars.
+
+   ```python
+   with torch.cuda.device(x.device):
+       path = _tvm_ffi.artifact("my_op_v1", x.device)
+       forward = _tvm_ffi.function(path, "forward", x.device)
+       forward(x, out)
+   ```
+
+Under the bundle root, `linux-x86_64-sm120/my_op_v1.so` serves SM120 devices. A schedule compiled for a specific SM count goes in e.g. `linux-x86_64-sm103-148/`; that directory takes precedence over the same architecture's general directory. Missing targets allow CK to select its next capable backend. Add a directory and a validated artifact to enable another architecture. A provider can install the same multi-architecture binary under each supported target. Exact capability matching prevents accidental cross-generation dispatch. Bump the filename version when the argument contract changes.
+
+Artifact paths, modules, and callables are cached in process. Modules stay alive per device through CUDA graph replay. Broken selected modules and launch errors propagate. `ck.list_backends()["tvm_ffi"]` reports backend registration and its operators; availability of a particular variant depends on the input device and installed artifacts. `ck.disable_backend("tvm_ffi")` and `ck.use_backend("eager")` use the normal CK controls.
 
 The draft uses a local artifact directory. Release wheels, CI publication, other platforms and GPU families require separate qualification.

@@ -16,12 +16,15 @@ def artifact(name, device):
     if device.type != "cuda" or torch.version.hip or not torch.cuda.is_available():
         return None
     props = torch.cuda.get_device_properties(device)
-    target = f"{sys.platform}-{platform.machine()}-sm{props.major}{props.minor}-{props.multi_processor_count}"
+    target = f"{sys.platform}-{platform.machine()}-sm{props.major}{props.minor}"
     root = os.environ.get("COMFY_KITCHEN_TVM_FFI_DIR")
     if root is None:
         root = Path(__file__).with_name("_kernels")
-    path = Path(root) / target / f"{name}.so"
-    return path if path.is_file() and find_spec("tvm_ffi") else None
+    for variant in (f"{target}-{props.multi_processor_count}", target):
+        path = Path(root) / variant / f"{name}.so"
+        if path.is_file() and find_spec("tvm_ffi"):
+            return path
+    return None
 
 
 @torch.compiler.assume_constant_result

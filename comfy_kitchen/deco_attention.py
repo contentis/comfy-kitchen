@@ -7,6 +7,8 @@ from torch.nn.functional import scaled_dot_product_attention
 
 from . import _tvm_ffi
 from .allocation import allocation_context
+from .constraints import ValidationResult
+from .registry import registry
 
 _MODULE = "deco_fp4_fp8_v1"
 
@@ -148,6 +150,37 @@ def _fake(q, k, v, tags):
     return q.new_empty((b, s, h, d)).transpose(1, 2)
 
 
+def _module_support(kwargs):
+    q, k, v = (kwargs.get(name) for name in ("q", "k", "v"))
+    if q is None or k is None or v is None:
+        return ValidationResult.fail("q/k/v", "requires three inputs")
+    if (
+        _valid_inputs(q, k, v)
+        and kwargs.get("attn_mask") is None
+        and not kwargs.get("dropout_p", 0.0)
+        and q.shape[2] > 9216
+        and not kwargs.get("is_causal", False)
+        and not kwargs.get("enable_gqa", False)
+        and kwargs.get("scale") in (None, 128**-0.5, 1.0 / 128**0.5)
+        and not (torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v)))
+        and not any(torch.autograd.forward_ad.unpack_dual(t).tangent is not None for t in (q, k, v))
+        and not (torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") != q.dtype)
+        and _tvm_ffi.available(_MODULE, q.device)
+    ):
+        return ValidationResult.ok()
+    return ValidationResult.fail(
+        "q/k/v", "requires supported inference inputs and a compatible DeCo artifact"
+    )
+
+
+def _run_deco(q, k, v, token_tags=None, **options):
+    return _deco(q, k, v, token_tags)
+
+
+def _torch_deco(q, k, v, token_tags=None, **options):
+    return scaled_dot_product_attention(q, k, v, **options)
+
+
 def deco_attention(
     q,
     k,
@@ -162,20 +195,15 @@ def deco_attention(
 ):
     """SDPA for BHND inputs. Optional integer tags balance the basis sample across modalities."""
     _check_tags(q, token_tags)
-    if (
-        _valid_inputs(q, k, v)
-        and attn_mask is None
-        and not dropout_p
-        and q.shape[2] > 9216
-        and not is_causal
-        and not enable_gqa
-        and scale in (None, 128**-0.5, 1.0 / 128**0.5)
-        and not (torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v)))
-        and not any(torch.autograd.forward_ad.unpack_dual(t).tangent is not None for t in (q, k, v))
-        and not (torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") != q.dtype)
-        and _tvm_ffi.available(_MODULE, q.device)
-    ):
-        return _deco(q, k, v, token_tags)
-    return scaled_dot_product_attention(
-        q, k, v, attn_mask, dropout_p, is_causal, scale=scale, enable_gqa=enable_gqa
-    )
+    kwargs = {
+        "q": q,
+        "k": k,
+        "v": v,
+        "attn_mask": attn_mask,
+        "dropout_p": dropout_p,
+        "is_causal": is_causal,
+        "scale": scale,
+        "enable_gqa": enable_gqa,
+        "token_tags": token_tags,
+    }
+    return registry.get_implementation("deco_attention", kwargs=kwargs)(**kwargs)
