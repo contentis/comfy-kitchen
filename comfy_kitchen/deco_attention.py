@@ -10,7 +10,7 @@ from .allocation import allocation_context
 from .constraints import ValidationResult
 from .registry import registry
 
-_MODULE = "deco_fp4_fp8_v1"
+_MODULE = "deco_attention_v1"
 
 
 @cache
@@ -117,7 +117,9 @@ def _deco(
     _check_tags(q, tags)
     b, h, s, d = q.shape
     with torch.cuda.device(q.device), allocation_context():
-        run = _tvm_ffi.function(_tvm_ffi.artifact(_MODULE, q.device), "deco", q.device)
+        run = _tvm_ffi.function(_MODULE, "deco", q.device)
+        if run is None:
+            raise RuntimeError(f"No compatible DeCo artifact for {q.device}")
         rotation, table = _sampling(q.device, s, tags is not None)
         rows = table if tags is None else _tagged_rows(tags.reshape(-1), table)
         # The upstream scalar loads use dense BSHD addressing. An aligned BSHD view is zero-copy.
@@ -165,7 +167,7 @@ def _module_support(kwargs):
         and not (torch.is_grad_enabled() and any(t.requires_grad for t in (q, k, v)))
         and not any(torch.autograd.forward_ad.unpack_dual(t).tangent is not None for t in (q, k, v))
         and not (torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") != q.dtype)
-        and _tvm_ffi.available(_MODULE, q.device)
+        and _tvm_ffi.available(_MODULE, "deco", q.device)
     ):
         return ValidationResult.ok()
     return ValidationResult.fail(

@@ -25,7 +25,7 @@ def test_b300_module(b, h, s, tagged):
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     device = torch.device("cuda", torch.cuda.current_device())
-    if _tvm_ffi.artifact("deco_fp4_fp8_v1", device) is None:
+    if not _tvm_ffi.available("deco_attention_v1", "deco", device):
         pytest.skip("build the DeCo module first")
     with torch.inference_mode():
         q, k, v = [
@@ -75,45 +75,75 @@ def test_short_sequence_routes_to_torch():
     assert torch.equal(ck.deco_attention(q, q, q), expected)
 
 
-def test_artifact_prefers_sku_and_accepts_architecture(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    device = torch.device("cuda:1")
+@pytest.mark.parametrize(
+    ("platform", "wheel_platform", "filename"),
+    [
+        ("linux", "linux-x86_64", "sample.linux_x86_64.so"),
+        ("linux", "linux-aarch64", "sample.linux_aarch64.so"),
+        ("win32", "win-amd64", "sample.win_amd64.dll"),
+        ("win32", "win-arm64", "sample.win_arm64.dll"),
+    ],
+)
+def test_artifact_filename(tmp_path, monkeypatch, platform, wheel_platform, filename):
     monkeypatch.setenv("COMFY_KITCHEN_TVM_FFI_DIR", str(tmp_path))
-    monkeypatch.setattr(torch.version, "hip", None)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-
-    def properties(selected):
-        assert selected == device
-        return SimpleNamespace(major=12, minor=0, multi_processor_count=84)
-
-    monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    monkeypatch.setattr(_tvm_ffi.sysconfig, "get_platform", lambda: wheel_platform)
+    monkeypatch.setattr(_tvm_ffi.sys, "platform", platform)
     monkeypatch.setattr(_tvm_ffi, "find_spec", lambda _: True)
-    prefix = f"{_tvm_ffi.sys.platform}-{_tvm_ffi.platform.machine()}-sm120"
-    generic = tmp_path / prefix / "sample.so"
-    specific = tmp_path / f"{prefix}-84" / "sample.so"
-    generic.parent.mkdir()
-    specific.parent.mkdir()
-    generic.touch()
-    assert _tvm_ffi.artifact.__wrapped__("sample", device) == generic
-    specific.touch()
-    assert _tvm_ffi.artifact.__wrapped__("sample", device) == specific
-    assert _tvm_ffi.artifact.__wrapped__("missing", device) is None
+    path = tmp_path / filename
+    path.touch()
+    assert _tvm_ffi.artifact.__wrapped__("sample") == path
+    assert _tvm_ffi.artifact.__wrapped__("missing") is None
 
 
 def test_backend_controls():
-    info = ck.list_backends()["tvm_ffi"]
+    info = ck.list_backends()["cuda"]
     if not info["available"] or not torch.cuda.is_available():
         pytest.skip("optional backend unavailable")
-    assert "deco_attention" in info["capabilities"]
+    assert "tvm_ffi" not in ck.list_backends()
     device = torch.device("cuda", torch.cuda.current_device())
-    if _tvm_ffi.artifact("deco_fp4_fp8_v1", device) is None:
+    if not _tvm_ffi.available("deco_attention_v1", "deco", device):
         pytest.skip("DeCo module required")
     q = torch.randn((1, 3, 9217, 128), device=device, dtype=torch.bfloat16)
     with ck.use_backend("eager"):
         expected = ck.deco_attention(q, q, q)
-    with ck.use_backend("tvm_ffi"):
+    assert "deco_attention" in info["capabilities"]
+    with ck.use_backend("cuda"):
         accelerated = ck.deco_attention(q, q, q)
     assert not torch.equal(accelerated, expected)
-    ck.disable_backend("tvm_ffi")
+    ck.disable_backend("cuda")
     assert torch.equal(ck.deco_attention(q, q, q), expected)
+
+
+def test_symbol_selection(monkeypatch, tmp_path):
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    device = torch.device("cuda:1")
+    entries = {"forward_sm120": object(), "forward_sm120_84": object()}
+    module = SimpleNamespace(
+        implements_function=entries.__contains__, get_function=entries.__getitem__
+    )
+    loads = []
+
+    def load(path):
+        loads.append(path)
+        return module
+
+    path = tmp_path / "sample.so"
+    monkeypatch.setattr(_tvm_ffi, "artifact", lambda name: path)
+    monkeypatch.setattr(_tvm_ffi, "_modules", {})
+    monkeypatch.setitem(sys.modules, "tvm_ffi", SimpleNamespace(load_module=load))
+    monkeypatch.setattr(torch.cuda, "device", lambda selected: nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda selected: SimpleNamespace(major=12, minor=0, multi_processor_count=84),
+    )
+    resolve = _tvm_ffi.function.__wrapped__
+    assert resolve("sample", "forward", device) is entries.pop("forward_sm120_84")
+    assert resolve("sample", "forward", device) is entries.pop("forward_sm120")
+    assert resolve("sample", "forward", device) is None
+    assert loads == [str(path)]

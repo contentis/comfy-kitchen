@@ -30,8 +30,11 @@ from comfy_kitchen._rope_utils import (
     trim_rope_freqs,
 )
 from comfy_kitchen.allocation import allocation_context
+from comfy_kitchen import _tvm_ffi
+from comfy_kitchen.deco_attention import _MODULE as _DECO_MODULE, _module_support, _run_deco as deco_attention
 
 __all__ = [
+    "deco_attention",
     "na3d",
     "window_attention",
     "delaunay3d",
@@ -5427,18 +5430,19 @@ def _build_constraints() -> dict:
 
 def _register():
     """Register CUDA backend with the global registry."""
-    if not _EXT_AVAILABLE:
-        registry.mark_unavailable("cuda", _EXT_ERROR)
-        return
-
-    if not torch.cuda.is_available():
-        registry.mark_unavailable("cuda", "CUDA not available on this system")
+    capabilities = _build_constraints() if _EXT_AVAILABLE else {}
+    if _tvm_ffi.artifact(_DECO_MODULE) is not None:
+        capabilities["deco_attention"] = FunctionConstraints(
+            default_devices=frozenset({"cuda"}), call_rules=(_module_support,)
+        )
+    if not capabilities or not torch.cuda.is_available():
+        registry.mark_unavailable("cuda", _EXT_ERROR if not capabilities else "CUDA unavailable")
         return
 
     registry.register(
         name="cuda",
         module=__import__(__name__, fromlist=__all__),
-        capabilities=_build_constraints(),
+        capabilities=capabilities,
     )
 
 

@@ -47,14 +47,10 @@ def restore_backend_selection():
 
 
 def cuda_backend_available() -> bool:
-    """Whether the compiled CUDA backend is loadable.
+    """Whether CUDA native-extension operations can run in this process."""
+    from comfy_kitchen.backends import cuda
 
-    Not torch.cuda.is_available(): PyTorch reports ROCm devices as "cuda", so on
-    a ROCm build that is True with no CUDA extension present. Tests that drive
-    the CUDA backend specifically must gate on this or they fail instead of
-    skipping. On a CUDA box the two are equivalent.
-    """
-    return ck.list_backends().get("cuda", {}).get("available", False)
+    return cuda._EXT_AVAILABLE and ck.registry.is_available("cuda")
 
 
 requires_cuda_backend = pytest.mark.skipif(
@@ -75,8 +71,7 @@ def skip_unless_gfx12_wmma() -> None:
 
 def gpu_backend_available() -> bool:
     """Whether the compiled CUDA or HIP backend is loadable, for ops both implement."""
-    backends = ck.list_backends()
-    return any(backends.get(name, {}).get("available", False) for name in ("cuda", "hip"))
+    return cuda_backend_available() or ck.registry.is_available("hip")
 
 
 requires_hip_backend = pytest.mark.skipif(

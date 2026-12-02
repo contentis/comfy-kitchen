@@ -1,4 +1,4 @@
-"""Export the SM103 DeCo host and kernels from a pinned, unmodified upstream source directory."""
+"""Export the SM100/SM103 DeCo host and kernels from a pinned, unmodified upstream source directory."""
 
 import argparse
 import hashlib
@@ -10,7 +10,7 @@ import tempfile
 from importlib.metadata import version
 from pathlib import Path
 
-from export_module import export_module
+from export_module import host_tag, link_module
 
 # NVIDIA/TensorRT-LLM 6b529341af77f98e9c796510b03f0cdf7cf38128
 SOURCE_HASH = "bd7e97a4e2a3e8e6e9c5006d3068e0466474d6d9942af219eca14266dac5ea88"
@@ -35,25 +35,29 @@ def stage_source(source, stage):
     sys.path.insert(0, str(stage))
 
 
-def build(source, root):
-    if (sys.platform, platform.machine()) != ("linux", "x86_64"):
-        raise ValueError("This provider builds Linux x86_64 SM103 modules")
+def build(source, root, objects_only):
+    if sys.platform != "linux" or platform.machine() not in ("x86_64", "aarch64"):
+        raise ValueError("The DeCo builder currently supports Linux x86_64 and aarch64")
     import torch
 
     # CuTe 4.8.1 queries device zero's shared-memory capacity for min_blocks_per_mp.
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability(0) != (10, 3):
-        raise RuntimeError("Expose a B300 as CUDA device 0 to build this provider")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability(0) not in (
+        (10, 0),
+        (10, 3),
+    ):
+        raise RuntimeError("Expose an SM100 or SM103 GPU as CUDA device 0 to build this provider")
+    major, minor = torch.cuda.get_device_capability(0)
+    arch = f"sm{major}{minor}"
     sms = torch.cuda.get_device_properties(0).multi_processor_count
     for package, expected in (("nvidia-cutlass-dsl", "4.8.1"), ("apache-tvm-ffi", "0.1.16")):
         if version(package) != expected:
             raise ValueError(f"Expected {package}=={expected}")
-    os.environ["CUTE_DSL_ARCH"] = "sm_103a"
+    os.environ["CUTE_DSL_ARCH"] = f"sm_{major}{minor}a"
     import cutlass
     import cutlass.cute as cute
 
-    dest = root / f"linux-x86_64-sm103-{sms}"
-    dest.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=dest) as tmp:
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
         stage = Path(tmp)
         stage_source(source, stage)
         from deco_host import make_host
@@ -94,12 +98,23 @@ def build(source, root):
             stream,
             options="--enable-tvm-ffi",
         )
-        export_module(run, "deco", dest / "deco_fp4_fp8_v1.so")
+        symbol = f"deco_{arch}_{sms}"
+        obj = stage / f"{symbol}.{host_tag()}.o"
+        run.export_to_c(str(obj), function_name=symbol)
+        if objects_only:
+            obj.replace(root / obj.name)
+        else:
+            link_module([obj], "deco_attention_v1", root)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--objects-only",
+        action="store_true",
+        help="Export one relocatable object for a later multi-target link",
+    )
     args = parser.parse_args()
-    build(args.source, args.output)
+    build(args.source, args.output, args.objects_only)

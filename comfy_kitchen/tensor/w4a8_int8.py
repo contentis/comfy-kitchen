@@ -280,6 +280,7 @@ class AsymW4A8Int8Layout(QuantizedLayout):
             or not qdata.is_cuda
             or torch.version.hip is not None
             or not registry.is_available("cuda")
+            or registry.get_constraints("cuda", "w4a8_int8_linear") is None
             or torch.cuda.get_device_capability(qdata.device) < (8, 0)
         ):
             return weight

@@ -8,6 +8,8 @@ from comfy_kitchen.exceptions import (
     NoCapableBackendError,
 )
 
+from .conftest import cuda_backend_available
+
 
 class TestBackendSystem:
     def test_list_backends(self):
@@ -58,7 +60,7 @@ class TestBackendSystem:
         assert "dequantize_int8_simple" in eager_caps
 
         # Check cuda (if available)
-        if backends["cuda"]["available"]:
+        if cuda_backend_available():
             cuda_caps = backends["cuda"]["capabilities"]
             assert "int8_linear" in cuda_caps
 
