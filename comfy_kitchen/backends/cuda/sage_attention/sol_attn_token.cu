@@ -1,483 +1,287 @@
-/*
- * SPDX-FileCopyrightText: Copyright (c) 2025 Comfy Org. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-// Sol-Attn token routing: a centroid shared by TOK_GROUP neighbouring
-// query blocks scores every token in the blocks none of them routed, using the
-// exact kernel's tile body. 64 centroids per CTA, the tile list split over
-// gridDim.y:
-//   pass 1  per-centroid score histogram (0.25 log2 bins on [ref - 8, ref + 16),
-//           2.0 bins up to ref + 80; ref = route's best unrouted pooled score)
-//   pass 2  the threshold admits whole bins until n_tok would overflow, so the
-//           selected set does not depend on scheduling; tokens above it are
-//           listed for the exact kernel, the rest become a softmax state that
-//           replaces route's pooled tail
-// A sort makes each list's order deterministic and a merge folds the splits'
-// states into the exact kernel's handover buffers. Shared memory stays under
-// 33 KB so three CTAs fit per SM.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright (c) 2025 Comfy Org. All rights reserved.
+#include "sol_workspace.cuh"
+#include <algorithm>
 
-#include <cuda_runtime.h>
-#include <cuda_bf16.h>
-#include <cstdint>
-
-#include "sol_layout.cuh"
-
+namespace sol {
 namespace {
-using namespace sol;
+constexpr int D = HEAD_DIM, bins = TOK_HIST_BINS, threads = 128;
+constexpr int tile_bytes = BLOCK*D;
+constexpr float window = 8.f;
 
-constexpr int HD = HEAD_DIM, BQ = BLOCK, BK = BLOCK;
-constexpr int NWARP = BQ / 16, NTHREADS = NWARP * 32;
-constexpr int KC = TILE_KC, NKT = TILE_NKT, NT = TILE_NT;   // tile shapes: sol_layout.cuh
-constexpr int LDK = TILE_LDK, LDV = TILE_LDV;
-constexpr int NSTAGE = 2;
-constexpr int NB = TOK_HIST_BINS;             // histogram bins, 16-bit counts packed in pairs
-constexpr float HLO = 8.f, HW = 0.25f;        // window below ref / fine bin width, log2 units
-constexpr int NB_FINE = 96;                   // fine bins cover [ref - 8, ref + 16); coarse ones above
-constexpr float HW_COARSE = 2.f;              // coarse bin width: 32 bins up to ref + 80
-// bin index for a score `rel` log2 units above (ref - HLO), and the lower edge of a bin
-__device__ __forceinline__ int hist_bin(float rel) {
-    const float fine = (float)NB_FINE * HW;
-    return rel < fine ? (int)(rel / HW) : min(NB - 1, NB_FINE + (int)((rel - fine) / HW_COARSE));
+__device__ int bin_index(float x) {
+    return x < 24.f ? int(x*4.f) : (x >= 86.f ? bins-1 : 96+int((x-24.f)*0.5f));
 }
-__device__ __forceinline__ float hist_edge(int b) {
-    return b <= NB_FINE ? (float)b * HW : (float)NB_FINE * HW + (float)(b - NB_FINE) * HW_COARSE;
-}
-constexpr int P1_MAX_TILES = 1023;            // per pass-1 split: 1023 x 64 counts stay below a 16-bit bin
-constexpr float MASKED = TILE_MASKED;         // scores at or below this are masked
-constexpr int HIST_STRIDE = 1;                // pass 1 walks every tile; exact counts keep the cap from binding
-
-__host__ size_t token_smem_bytes(int pass) {
-    size_t n = (size_t)NSTAGE * BK * LDK;
-    n += pass == 1 ? (size_t)BQ * NB * sizeof(uint16_t)
-                   : (size_t)NSTAGE * HD * LDV + (size_t)BQ * sizeof(float);
-    return n;
+__device__ float bin_edge(int i) {
+    return i <= 96 ? i*0.25f : 24.f+(i-96)*2.f;
 }
 
-// per group of TOK_GROUP query blocks: centroid (quantized like prep_q's), best
-// unrouted pooled score, and the blocks unrouted by every member
-__global__ void sol_token_group_kernel(const float* __restrict__ qmean,        // [B*H, NPAD, HD]
-                                       const float* __restrict__ tok_ref,      // [B*H, NQ]
-                                       const uint32_t* __restrict__ bits,      // [B*H, NQ, W] unrouted
-                                       int8_t* __restrict__ gcen8, float* __restrict__ gcens,
-                                       float* __restrict__ gref, uint32_t* __restrict__ gbits,
-                                       int NQ, int NPAD, int NG, int W) {
-    __shared__ __align__(16) float sred[HD];
-    const int grp = blockIdx.x, bh = blockIdx.y, d = threadIdx.x;
-    const int qb0 = grp * TOK_GROUP, qb1 = min(NQ, qb0 + TOK_GROUP);
-    float c = 0.f;
-    for (int qb = qb0; qb < qb1; ++qb) c += qmean[((size_t)bh * NPAD + qb) * HD + d];
-    c /= (float)(qb1 - qb0);
-    const float csc = fmaxf(block_max128(fabsf(c), sred) / 127.0f, 1e-8f);
-    const size_t gs = (size_t)bh * NG + grp;
-    gcen8[gs * HD + perm_d(d)] = q8(c, 1.f / csc);
-    if (d == 0) {
-        gcens[gs] = csc;
-        float r = NEG;
-        for (int qb = qb0; qb < qb1; ++qb) r = fmaxf(r, tok_ref[(size_t)bh * NQ + qb]);
-        gref[gs] = r;
+__global__ void group_queries(Workspace w) {
+    __shared__ float reduction[D];
+    int group = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
+    int first = group*TOK_GROUP, end = min(first+TOK_GROUP,w.blocks);
+    int64_t dst = int64_t(head)*w.groups()+group, query_base = int64_t(head)*w.blocks+first;
+    float x = 0;
+    for (int q = first; q < end; ++q)
+        x += w.get<float>(qmean)[(int64_t(head)*w.pooled+q)*D+d];
+    x /= end-first;
+    float scale = fmaxf(block_max128(fabsf(x),reduction)/127.f,1e-8f);
+    w.get<int8_t>(gCen8)[dst*D+perm_d(d)] = q8(x,1.f/scale);
+    if (!d) {
+        w.get<float>(gCens)[dst] = scale;
+        float peak = NEG;
+        for (int q = first; q < end; ++q)
+            peak = fmaxf(peak,w.get<float>(tokRef)[query_base+q-first]);
+        w.get<float>(gRef)[dst] = peak;
     }
-    for (int w = d; w < W; w += HD) {
-        uint32_t u = 0xffffffffu;
-        for (int qb = qb0; qb < qb1; ++qb) u &= bits[((size_t)bh * NQ + qb) * W + w];
-        gbits[gs * W + w] = u;
+    for (int word = d; word < w.words(); word += D) {
+        unsigned mask = ~0u;
+        for (int q = first; q < end; ++q)
+            mask &= w.get<uint32_t>(tokBits)[(query_base+q-first)*w.words()+word];
+        w.get<uint32_t>(gBits)[dst*w.words()+word] = mask;
     }
 }
 
-// per CTA of 64 groups: the union of the rows' unrouted blocks as a tile list
-__global__ void sol_token_tiles_kernel(const uint32_t* __restrict__ bits, uint16_t* __restrict__ tiles,
-                                       int32_t* __restrict__ tile_cnt, int NQ, int NTB, int W) {
-    __shared__ uint32_t su[2048];   // NTB <= 65536 blocks
-    __shared__ int scount;
-    const int grp = blockIdx.x, bh = blockIdx.y, qb0 = grp * BQ;
-    for (int w = threadIdx.x; w < W; w += blockDim.x) {
-        uint32_t u = 0u;
-        for (int r = 0; r < BQ && qb0 + r < NQ; ++r) u |= bits[((size_t)bh * NQ + qb0 + r) * W + w];
-        su[w] = u;
+__global__ void union_tiles(Workspace w) {
+    __shared__ uint32_t mask[2048];
+    int head = blockIdx.y, start = blockIdx.x*BLOCK, num_groups = w.groups();
+    auto src = w.get<uint32_t>(gBits)+int64_t(head)*num_groups*w.words();
+    for (int word = threadIdx.x; word < w.words(); word += blockDim.x) {
+        unsigned value = 0;
+        for (int g = start; g < min(num_groups,start+BLOCK); ++g)
+            value |= src[int64_t(g)*w.words()+word];
+        mask[word] = value;
     }
-    if (threadIdx.x == 0) scount = 0;
     __syncthreads();
-    uint16_t* out = tiles + ((size_t)bh * gridDim.x + grp) * NTB;
-    if (threadIdx.x == 0) {   // in order, so the walk streams K/V sequentially
+    if (threadIdx.x == 0) {
+        int64_t slot = int64_t(head)*gridDim.x+blockIdx.x;
+        auto list = w.get<uint16_t>(tokTiles)+slot*w.blocks;
         int n = 0;
-        for (int w = 0; w < W; ++w) {
-            uint32_t u = su[w];
-            while (u) {
-                const int b = __ffs(u) - 1;
-                out[n++] = (uint16_t)(w * 32 + b);
-                u &= u - 1;
-            }
-        }
-        tile_cnt[(size_t)bh * gridDim.x + grp] = n;
+        for (int word = 0; word < w.words(); ++word)
+            for (unsigned bits = mask[word]; bits; bits &= bits-1)
+                list[n++] = uint16_t(word*32+__ffs(bits)-1);
+        w.get<int32_t>(tokTileCnt)[slot] = n;
     }
 }
 
-// 3 blocks/SM: no spill on sm_120; Ampere spills 56 B but is ~15% faster than at 2.
+template<bool Count>
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200 || (__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890))
-#define SOL_TOKEN_BOUNDS __launch_bounds__(NTHREADS, 3)
+__global__ __launch_bounds__(threads,3)
 #else
-#define SOL_TOKEN_BOUNDS __launch_bounds__(NTHREADS)
+__global__ __launch_bounds__(threads)
 #endif
-
-template <int PASS>
-__global__ void SOL_TOKEN_BOUNDS sol_token_kernel(
-    const int8_t* __restrict__ cen8, const float* __restrict__ cens,
-    const int8_t* __restrict__ kiP, const float2* __restrict__ ksb,
-    const int8_t* __restrict__ vTi,
-    const uint32_t* __restrict__ bits,                                    // [B*H,NQ,W] candidate bitmap
-    const uint16_t* __restrict__ tiles, const int32_t* __restrict__ tile_cnt,   // per CTA candidate tile list
-    const float* __restrict__ tok_ref, uint32_t* __restrict__ tok_hist,   // [B*H,NQ,NB]
-    uint32_t* __restrict__ tok_idx, int32_t* __restrict__ tok_cnt,
-    __nv_bfloat16* __restrict__ part_o, float* __restrict__ part_m,     // [NSPLIT,B*H,NQ,(HD)]; o in bf16 like the route handover
-    float* __restrict__ part_l,
-    int Tp, int NQ, int NTB, int n_tok, int tail,       // NQ: rows = groups of TOK_GROUP query blocks
-    int NQB, int sink_q_start, int sink_q_end, float scale_log2)   // NQB: query blocks
-{
+void token_tiles(Workspace w, Routing r) {
 #if SOL_SM80
-    extern __shared__ __align__(16) int8_t smem[];
-    const int W = (NTB + 31) >> 5;
-    int8_t* sK = smem;
-    int8_t* sVt = sK + NSTAGE * BK * LDK;
-    uint32_t* hist = reinterpret_cast<uint32_t*>(PASS == 2 ? sVt + NSTAGE * HD * LDV : sVt);   // PASS 1: BQ x NB/2 words (two 16-bit counts); PASS 2: BQ thresholds
-    float* sthr = reinterpret_cast<float*>(hist);
-    // grid (groups, splits, B*H): one head's CTAs are consecutive so its K/V stays in L2
-    const int bh = blockIdx.z;
-    const int split = blockIdx.y, nsplit = gridDim.y;
-    const uint16_t* my_tiles = tiles + ((size_t)bh * gridDim.x + blockIdx.x) * NTB;
-    const int n_tiles = tile_cnt[(size_t)bh * gridDim.x + blockIdx.x];
-    const int chunk = (n_tiles + nsplit - 1) / nsplit;
-    const int kb_begin = split * chunk, kb_end = min(n_tiles, kb_begin + chunk);
-    constexpr int STEP = PASS == 1 ? HIST_STRIDE : 1;
-#define SK(b)   (sK   + (size_t)(b) * BK * LDK)
-#define SVT(b)  (sVt  + (size_t)(b) * HD * LDV)
+    extern __shared__ __align__(16) int8_t storage[];
+    auto keys = reinterpret_cast<int8_t (*)[tile_bytes]>(storage);
+    auto values = keys+2;
+    auto histogram = reinterpret_cast<unsigned*>(keys+2);
+    __shared__ float limits[BLOCK];
 
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int g = lane >> 2, qd = lane & 3;
-    const int qb0 = blockIdx.x * BQ;
-    const int64_t vT_base = (int64_t)bh * HD * Tp;
-    const int64_t kp_base = (int64_t)bh * Tp;
-    const int64_t kd_base = (int64_t)bh * Tp * HD;
-
-    const int row0 = warp * 16 + g;
-    const int rows[2] = {row0, row0 + 8};
-    const int qbr[2] = {qb0 + row0, qb0 + row0 + 8};
-    bool active[2];   // a group is dense only when every member block is a sink_q row
-    #pragma unroll
-    for (int rr = 0; rr < 2; ++rr) {
-        const int m0 = qbr[rr] * TOK_GROUP, m1 = min(NQB, m0 + TOK_GROUP) - 1;
-        active[rr] = qbr[rr] < NQ && !(m0 >= sink_q_start && m1 < sink_q_end);
-    }
-
-    // centroid fragments (cen8 is perm_d'd like the q rows)
-    uint32_t qa[KC][4];
-    float qsc[2];
-    {
-        const int r0 = min(qbr[0], NQ - 1), r1 = min(qbr[1], NQ - 1);
-        const int8_t* p0 = cen8 + ((size_t)bh * NQ + r0) * HD;
-        const int8_t* p1 = cen8 + ((size_t)bh * NQ + r1) * HD;
-        #pragma unroll
-        for (int kc = 0; kc < KC; ++kc) {
-            const int c0 = kc * 32 + qd * 8;
-            const uint2 a0 = *reinterpret_cast<const uint2*>(p0 + c0);
-            const uint2 a1 = *reinterpret_cast<const uint2*>(p1 + c0);
-            qa[kc][0] = a0.x; qa[kc][2] = a0.y;
-            qa[kc][1] = a1.x; qa[kc][3] = a1.y;
-        }
-        qsc[0] = cens[(size_t)bh * NQ + r0] * scale_log2;
-        qsc[1] = cens[(size_t)bh * NQ + r1] * scale_log2;
-    }
-    float ref[2], thr[2] = {3.0e38f, 3.0e38f};
-    #pragma unroll
-    for (int rr = 0; rr < 2; ++rr) {
-        const size_t qs = (size_t)bh * NQ + min(qbr[rr], NQ - 1);
-        ref[rr] = active[rr] ? tok_ref[qs] : NEG;
-    }
-
-    if (PASS == 1) for (int i = tid; i < BQ * NB / 2; i += NTHREADS) hist[i] = 0u;
-    if (PASS == 2 && tid < BQ) {
-        // threshold: admit whole bins from the top until the next would overflow n_tok
-        const int qb = qb0 + tid;
-        float t = 3.0e38f;
-        const int m0 = qb * TOK_GROUP, m1 = min(NQB, m0 + TOK_GROUP) - 1;
-        if (qb < NQ && !(m0 >= sink_q_start && m1 < sink_q_end)) {
-            const uint32_t* h = tok_hist + ((size_t)bh * NQ + qb) * NB;
-            uint32_t acc = 0;
-            int b = NB - 1;
-            for (; b >= 0; --b) {
-                acc += h[b] * HIST_STRIDE;
-                if (acc > (uint32_t)n_tok) break;
+    int bh = blockIdx.z, t = threadIdx.x, quad = t%4, row = t%32/4;
+    int split = blockIdx.y, groups = w.groups(), group_base = blockIdx.x*BLOCK;
+    int lane_row[2]{t/32*16+row,t/32*16+row+8};
+    int group[2]{group_base+lane_row[0],group_base+lane_row[1]};
+    int64_t base = int64_t(bh)*groups;
+    int64_t g[2]{base+min(group[0],groups-1),base+min(group[1],groups-1)};
+    auto active = [&](int i) {
+        int first = i*TOK_GROUP;
+        return i < groups && !(r.dense(first) && r.dense(min(w.blocks-1,first+TOK_GROUP-1)));
+    };
+    bool enabled[2]{active(group[0]),active(group[1])};
+    float reference[2]{w.get<float>(gRef)[g[0]],w.get<float>(gRef)[g[1]]};
+    auto histograms = w.get<unsigned>(tokHist);
+    if constexpr (Count) {
+        for (int i = t; i < BLOCK*bins/2; i += threads) histogram[i] = 0;
+    } else if (t < BLOCK) {
+        int query_group = group_base+t;
+        float limit = 3e38f;
+        if (active(query_group)) {
+            int64_t i = base+query_group;
+            unsigned sum = 0;
+            int bin = bins-1;
+            for (; bin >= 0; --bin) {
+                sum += histograms[i*bins+bin];
+                if (sum > unsigned(w.budget)) break;
             }
-            // if every bin fits, nothing below the window is admitted: it was never counted
-            t = tok_ref[(size_t)bh * NQ + qb] - HLO + hist_edge(b + 1);
+            limit = w.get<float>(gRef)[i] - window + bin_edge(bin+1);
         }
-        sthr[tid] = t;
+        limits[t] = limit;
     }
     __syncthreads();
-    if (PASS == 2) { thr[0] = sthr[rows[0]]; thr[1] = sthr[rows[1]]; }
-    // candidate bitmap rows (dense rows have no candidates, so they mask out)
-    const uint32_t* bmrow[2] = {bits + ((size_t)bh * NQ + min(qbr[0], NQ - 1)) * W,
-                                bits + ((size_t)bh * NQ + min(qbr[1], NQ - 1)) * W};
+    uint32_t query[TILE_KC][4];
+    auto center = w.get<int8_t>(gCen8);
+    query_fragments(center+g[0]*D,center+g[1]*D,quad,query);
+    float scale[2]{w.get<float>(gCens)[g[0]]*r.scale,w.get<float>(gCens)[g[1]]*r.scale};
+    float maximum[2]{NEG,NEG}, previous[2]{NEG,NEG}, denom[2]{}, output[D/8][4]{};
+    int64_t slab = int64_t(bh)*gridDim.x+blockIdx.x;
+    auto list = w.get<uint16_t>(tokTiles)+slab*w.blocks;
+    int n = w.get<int32_t>(tokTileCnt)[slab];
+    int span = (n+gridDim.y-1)/gridDim.y, end = min(n,(split+1)*span), start = split*span;
+    auto load = [&](int block, int slot) {
+        int64_t key = int64_t(bh)*w.padded+block*BLOCK;
+        stage_k(keys[slot],w.get<int8_t>(kiP)+key*D);
+        if (!Count && r.tail)
+            stage_v(values[slot],w.get<int8_t>(vTi)+int64_t(bh)*w.padded*D+block*BLOCK,w.padded);
+    };
+    if (start < end) load(list[start],0);
+    cp_commit();
 
-    float o_acc[NT][4];
-    #pragma unroll
-    for (int nt = 0; nt < NT; ++nt) {
-        o_acc[nt][0] = 0.f; o_acc[nt][1] = 0.f; o_acc[nt][2] = 0.f; o_acc[nt][3] = 0.f;
-    }
-    float m_r[2] = {NEG, NEG}, l_r[2] = {0.f, 0.f}, c_r[2] = {NEG, NEG};
-
-#define SOLT_STAGE(kbi, buf)                                                   \
-    {                                                                          \
-        const int64_t k0_ = (int64_t)(kbi) * BK;                               \
-        constexpr int VEC = HD / 16;                                           \
-        for (int idx = tid; idx < BK * VEC; idx += NTHREADS) {                 \
-            const int p = idx / VEC, c16 = idx % VEC;                          \
-            cp_async16(SK(buf) + p * LDK + ((c16 ^ swz_k(p)) << 4),            \
-                       kiP + kd_base + (k0_ + p) * HD + c16 * 16);             \
-        }                                                                      \
-        if (PASS == 2) {                                                       \
-            for (int idx = tid; idx < HD * 4; idx += NTHREADS) {               \
-                const int c = idx >> 2, part = idx & 3;                        \
-                cp_async16(SVT(buf) + c * LDV + ((part ^ swz_v(c)) << 4),      \
-                           vTi + vT_base + (int64_t)c * Tp + k0_ + part * 16); \
-            }                                                                  \
-        }                                                                      \
-    }
-
-    #pragma unroll
-    for (int st = 0; st < NSTAGE - 1; ++st) {
-        if (kb_begin + st * STEP < kb_end) SOLT_STAGE(my_tiles[kb_begin + st * STEP], st);
+    for (int i = start; i < end; ++i) {
+        int slot = (i-start)%2, block = list[i];
+        if (i+1 < end) load(list[i+1],1-slot);
         cp_commit();
-    }
-
-    for (int kb = kb_begin, it = 0; kb < kb_end; kb += STEP, ++it) {
-        const int j = my_tiles[kb];
-        const int cur = it % NSTAGE;
-        const int ahead = kb + STEP * (NSTAGE - 1);
-        if (ahead < kb_end) SOLT_STAGE(my_tiles[ahead], (it + NSTAGE - 1) % NSTAGE);
-        cp_commit();
-        cp_wait<NSTAGE - 1>();
+        cp_wait<1>();
         __syncthreads();
-
-        const bool masked[2] = {
-            !active[0] || !((__ldg(bmrow[0] + (j >> 5)) >> (j & 31)) & 1u),
-            !active[1] || !((__ldg(bmrow[1] + (j >> 5)) >> (j & 31)) & 1u)};
-        // skip only when the whole warp's rows are routed here: the shuffles need every lane
-        if (__all_sync(0xffffffffu, masked[0] && masked[1])) {
-            __syncthreads();
-            continue;
-        }
-
-        int32_t s_acc[NKT][4];
-        tile_qk(SK(cur), qa, g, qd, s_acc);
-        float p_val[NKT][4];
-        float bmax[2] = {m_r[0] - 20.f, m_r[1] - 20.f};
-        bool has[2] = {false, false};
-        tile_scores<false>(s_acc, ksb + kp_base + (int64_t)j * BK, qsc, qd, p_val, bmax);
-        uint32_t sel[2] = {0u, 0u};   // PASS 2: this lane's selected columns, bit nt*2 + (e&1)
-        #pragma unroll
-        for (int nt = 0; nt < NKT; ++nt) {
-            #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const int row = e >> 1;
-                float s = p_val[nt][e];
-                if (masked[row]) s = NEG;
-                if (s > MASKED) {
-                    if (PASS == 1) {
-                        const float rel = s - ref[row] + HLO;   // below the window: not counted, not admitted
-                        if (rel >= 0.f) {
-                            const int bin = hist_bin(rel);
-                            atomicAdd(&hist[(rows[row] * NB + bin) >> 1], (bin & 1) ? 0x10000u : 1u);
-                        }
-                    } else if (s >= thr[row]) {
-                        sel[row] |= 1u << (nt * 2 + (e & 1));
+        bool use[2];
+#pragma unroll
+        for (int p = 0; p < 2; ++p)
+            use[p] = enabled[p] && ((w.get<uint32_t>(gBits)[g[p]*w.words()+block/32] >> (block%32)) & 1);
+        if (!__all_sync(0xffffffff,!use[0] && !use[1])) {
+            int32_t dots[TILE_NKT][4];
+            float score[TILE_NKT][4], peak[2]{maximum[0]-20.f,maximum[1]-20.f};
+            bool valid[2]{};
+            tile_qk(keys[slot],query,row,quad,dots);
+            tile_scores<false>(dots,w.get<float2>(ksb)+int64_t(bh)*w.padded+block*BLOCK,scale,quad,score,peak);
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                unsigned selected = 0;
+#pragma unroll
+                for (int j = 0; j < TILE_NKT*2; ++j) {
+                    float& x = score[j/2][p*2+j%2];
+                    if (!use[p]) x = NEG;
+                    if (x > TILE_MASKED) {
+                        if constexpr (Count) {
+                            float rel = x-reference[p]+window;
+                            if (rel >= 0) {
+                                int bin = bin_index(rel);
+                                atomicAdd(histogram+(lane_row[p]*bins+bin)/2,1u << (16*(bin%2)));
+                            }
+                        } else if (x >= limits[lane_row[p]]) selected |= 1u << j;
                     }
                 }
-                p_val[nt][e] = s;
-            }
-        }
-        if (PASS == 2) {
-            // one slot reservation per row per tile: quad prefix, lane 0 takes the range
-            #pragma unroll
-            for (int row = 0; row < 2; ++row) {
-                const int mine = __popc(sel[row]);
-                int prefix = mine;
-                int x = __shfl_up_sync(0xffffffffu, prefix, 1, 4);
-                if (qd >= 1) prefix += x;
-                x = __shfl_up_sync(0xffffffffu, prefix, 2, 4);
-                if (qd >= 2) prefix += x;
-                const int total = __shfl_sync(0xffffffffu, prefix, 3, 4);
-                uint32_t base = 0u;
-                if (qd == 0 && total) base = (uint32_t)atomicAdd(&tok_cnt[(size_t)bh * NQ + qbr[row]], total);
-                base = __shfl_sync(0xffffffffu, base, lane & ~3);
-                const uint32_t first = base + (uint32_t)(prefix - mine);
-                #pragma unroll
-                for (int b = 0; b < 2 * NKT; ++b) {   // static indexing keeps p_val in registers
-                    if (sel[row] & (1u << b)) {
-                        const uint32_t slot = first + (uint32_t)__popc(sel[row] & ((1u << b) - 1u));
-                        if (slot < (uint32_t)n_tok) {
-                            const int nt = b >> 1;
-                            tok_idx[((size_t)bh * NQ + qbr[row]) * n_tok + slot] =
-                                (uint32_t)(j * BK + perm_key(nt * 8 + qd * 2 + (b & 1)));
-                            p_val[nt][row * 2 + (b & 1)] = NEG;   // exact for every row now; leaves the tail
+                if constexpr (!Count) {
+                    unsigned mine = __popc(selected), prefix = mine;
+                    for (int delta = 1; delta <= 2; delta *= 2) {
+                        unsigned prev = __shfl_up_sync(0xffffffff,prefix,delta,4);
+                        if (quad >= delta) prefix += prev;
+                    }
+                    unsigned total = __shfl_sync(0xffffffff,prefix,3,4), pos = 0;
+                    if (!quad && total) pos = atomicAdd(w.get<int32_t>(tokCnt)+g[p],total);
+                    pos = __shfl_sync(0xffffffff,pos,0,4)+prefix-mine;
+#pragma unroll
+                    for (int j = 0; j < TILE_NKT*2; ++j) {
+                        if ((selected >> j) & 1) {
+                            if (pos < unsigned(w.budget)) {
+                                int packed_key = j/2*8+quad*2+j%2;
+                                w.get<uint32_t>(tokIdx)[g[p]*w.budget+pos] = block*BLOCK+perm_key(packed_key);
+                                score[j/2][p*2+j%2] = NEG;
+                            }
+                            ++pos;
                         }
                     }
                 }
             }
+            if (!Count && r.tail) {
+                tile_rowmax(score,peak,valid);
+                tile_softmax_pv<true>(score,peak,valid,values[slot],row,quad,maximum,denom,previous,output);
+            }
         }
-        if (PASS == 1 || !tail) {
-            __syncthreads();
-            continue;
-        }
-        tile_rowmax(p_val, bmax, has);   // after the masks and the listed tokens left the tail
-        tile_softmax_pv<true>(p_val, bmax, has, SVT(cur), g, qd, m_r, l_r, c_r, o_acc);   // shared with the exact kernel
         __syncthreads();
     }
-#undef SOLT_STAGE
 
-    if (PASS == 1) {
-        // this split's counts join the global histogram
-        for (int i = tid; i < BQ * NB; i += NTHREADS) {
-            const int r = i / NB, qb = qb0 + r;
-            const uint32_t cnt = (hist[i >> 1] >> ((i & 1) ? 16 : 0)) & 0xffffu;
-            if (qb < NQ && cnt) atomicAdd(&tok_hist[((size_t)bh * NQ + qb) * NB + (i % NB)], cnt);
+    if constexpr (Count) {
+        for (int i = t; i < BLOCK*bins; i += threads) {
+            int query_group = group_base+i/bins;
+            unsigned n = (histogram[i/2] >> (16*(i%2))) & 0xffff;
+            if (n && query_group < groups)
+                atomicAdd(histograms+(base+query_group)*bins+i%bins,n);
         }
-        return;
-    }
-
-    // this split's softmax state, in the exact kernel's units (o and l x255 / vsc)
-    #pragma unroll
-    for (int rr = 0; rr < 2; ++rr) {
-        if (qbr[rr] >= NQ) continue;
-        const size_t qs = ((size_t)split * gridDim.z + bh) * NQ + qbr[rr];
-        const float f = m_r[rr] > MASKED ? exp2f(c_r[rr] - m_r[rr]) : 1.f;
-        if (qd == 0) {
-            part_m[qs] = m_r[rr];
-            part_l[qs] = l_r[rr] * f;
-        }
-        __nv_bfloat16* orow = part_o + qs * HD;
-        #pragma unroll
-        for (int nt = 0; nt < NT; ++nt) {
-            const int c = nt * 8 + qd * 2;
-            *reinterpret_cast<__nv_bfloat162*>(orow + c) =
-                __floats2bfloat162_rn(o_acc[nt][rr * 2] * f, o_acc[nt][rr * 2 + 1] * f);
+    } else {
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            if (group[p] >= groups) continue;
+            int64_t part = (int64_t(split)*w.heads()+bh)*groups+group[p];
+            float weight = maximum[p] > TILE_MASKED ? exp2f(previous[p]-maximum[p]) : 1.f;
+            if (!quad) {
+                w.get<float>(tokPartM)[part] = maximum[p];
+                w.get<float>(tokPartL)[part] = denom[p]*weight;
+            }
+#pragma unroll
+            for (int d = 0; d < D/8; ++d)
+#pragma unroll
+                for (int j = 0; j < 2; ++j)
+                    w.get<nv_bfloat16>(tokPartO)[part*D+8*d+quad*2+j] = nv_bfloat16(output[d][2*p+j]*weight);
         }
     }
-#undef SK
-#undef SVT
-#endif  // SOL_SM80
+#endif
 }
 
-// sort each list so the exact kernel's order is deterministic: a 256-lane bitonic
-// network padded with a max sentinel (n_tok need not be a power of two)
-__global__ void sol_token_sort_kernel(uint32_t* __restrict__ tok_idx, const int32_t* __restrict__ tok_cnt,
-                                      int NQ, int n_tok) {
-    __shared__ uint32_t s[NTOK_MAX];
-    const size_t qs = (size_t)blockIdx.y * NQ + blockIdx.x;
-    const int n = min(tok_cnt[qs], n_tok), t = threadIdx.x;
-    uint32_t* row = tok_idx + qs * n_tok;
-    s[t] = t < n ? row[t] : 0xffffffffu;
+__global__ void sort_tokens(Workspace w) {
+    __shared__ uint32_t list[NTOK_MAX];
+    int64_t g = int64_t(blockIdx.y)*w.groups()+blockIdx.x;
+    int n = min(w.get<int32_t>(tokCnt)[g],w.budget), t = threadIdx.x;
+    auto tokens = w.get<uint32_t>(tokIdx)+g*w.budget;
+    list[t] = t < n ? tokens[t] : UINT32_MAX;
     __syncthreads();
-    for (int k = 2; k <= NTOK_MAX; k <<= 1) {
-        for (int j = k >> 1; j > 0; j >>= 1) {
-            const int p = t ^ j;
-            if (p > t) {
-                const bool up = (t & k) == 0;
-                const uint32_t a = s[t], b = s[p];
-                if ((a > b) == up) { s[t] = b; s[p] = a; }
+    for (int size = 2; size <= NTOK_MAX; size *= 2)
+        for (int stride = size/2; stride; stride /= 2) {
+            int partner = t^stride;
+            if (partner > t) {
+                bool ascending = !(t&size);
+                uint32_t a = list[t], b = list[partner];
+                list[t] = ascending ? min(a,b) : max(a,b);
+                list[partner] = ascending ? max(a,b) : min(a,b);
             }
             __syncthreads();
         }
+    if (t < n) tokens[t] = list[t];
+}
+
+__global__ void merge(Workspace w, int splits) {
+    int bh = blockIdx.y, q = blockIdx.x, d = threadIdx.x;
+    int64_t row = int64_t(bh)*w.blocks+q, group = int64_t(bh)*w.groups()+q/TOK_GROUP;
+    int64_t stride = int64_t(w.heads())*w.groups();
+    auto pmax = w.get<float>(tokPartM)+group;
+    auto pdenom = w.get<float>(tokPartL)+group;
+    auto pvalue = w.get<nv_bfloat16>(tokPartO)+group*D+d;
+    float old_max = w.get<float>(mPart)[row], maximum = old_max;
+    for (int i = 0; i < splits; ++i) maximum = fmaxf(maximum,pmax[i*stride]);
+    float weight = old_max > TILE_MASKED ? exp2f(old_max-maximum) : 0;
+    auto& value = w.get<nv_bfloat16>(oPart)[row*D+d];
+    float sum = float(value)*weight, denom = w.get<float>(lPart)[row]*weight;
+    for (int i = 0; i < splits; ++i) {
+        int64_t offset = i*stride;
+        weight = pmax[offset] > TILE_MASKED ? exp2f(pmax[offset]-maximum) : 0;
+        sum += float(pvalue[offset*D])*weight;
+        denom += pdenom[offset]*weight;
     }
-    if (t < n) row[t] = s[t];
-}
-
-// merge the split states into the exact kernel's handover buffers
-__global__ void sol_token_merge_kernel(
-    const __nv_bfloat16* __restrict__ part_o, const float* __restrict__ part_m,
-    const float* __restrict__ part_l,
-    __nv_bfloat16* __restrict__ o_part, float* __restrict__ m_part, float* __restrict__ l_part,
-    int NQ, int NG, int nsplit)
-{
-    const int qb = blockIdx.x, bh = blockIdx.y, c = threadIdx.x;
-    const size_t qs = (size_t)bh * NQ + qb;
-    const size_t qg = (size_t)bh * NG + qb / TOK_GROUP, stride = (size_t)gridDim.y * NG;
-    // route's pooled tail joins as one more split
-    const float rm = m_part[qs], rl = l_part[qs], ro = __bfloat162float(o_part[qs * HD + c]);
-    float m = rm;
-    for (int s = 0; s < nsplit; ++s) m = fmaxf(m, part_m[qg + s * stride]);
-    float l = 0.f, o = 0.f;
-    if (m > MASKED) {
-        if (rm > MASKED) { const float w = exp2f(rm - m); l += rl * w; o += ro * w; }
-        for (int s = 0; s < nsplit; ++s) {
-            const size_t p = qg + s * stride;
-            const float w = part_m[p] > MASKED ? exp2f(part_m[p] - m) : 0.f;
-            l += part_l[p] * w;
-            o += __bfloat162float(part_o[p * HD + c]) * w;
-        }
+    __syncthreads();
+    value = nv_bfloat16(sum);
+    if (!d) {
+        w.get<float>(mPart)[row] = maximum;
+        w.get<float>(lPart)[row] = denom;
     }
-    __syncthreads();   // every thread has read route's m/l before thread 0 overwrites them
-    o_part[qs * HD + c] = __float2bfloat16(o);
-    if (c == 0) { m_part[qs] = m; l_part[qs] = l; }
+}
 }
 
-}  // namespace
-
-// splits of the tile list: enough CTAs that short sequences fill the GPU and a
-// head's K/V stays in L2. A function of the shape only, so the plan can size the slots.
-int sol_token_splits(int B, int H, int NG) {
-    (void)B; (void)H;
-    const int groups = (NG + BQ - 1) / BQ;   // CTAs of 64 rows over the NG centroid rows
-    return max(1, min(8, (512 + groups - 1) / groups));
+int token_splits(int groups) {
+    int tiles = std::max(1,(groups+63)/64);
+    return std::clamp((512+tiles-1)/tiles,1,8);
 }
 
-void launch_sol_token(
-    const void* qmean, const void* tok_ref, const void* cand_bits,          // per query block (route / preprocess)
-    void* gcen8, void* gcens, void* gref, void* gbits,                        // per group
-    const void* kiP, const void* ksb, const void* vTi,
-    void* tok_tiles, void* tok_tilecnt,
-    void* tok_hist, void* tok_idx, void* tok_cnt, void* part_o, void* part_m, void* part_l,
-    void* o_part, void* m_part, void* l_part,
-    int B, int Tp, int H, int NQ, int NPAD, int NTB, int n_tok, int tail,
-    int sink_q_start, int sink_q_end, float scale_log2, cudaStream_t stream)
-{
-    const size_t s1 = token_smem_bytes(1), s2 = token_smem_bytes(2);
-    const int W = (NTB + 31) / 32;
-    const int NG = (NQ + TOK_GROUP - 1) / TOK_GROUP;
-    const int nsplit = sol_token_splits(B, H, NG);
-    dim3 grid((NG + BQ - 1) / BQ, nsplit, B * H);
-    sol_token_group_kernel<<<dim3(NG, B * H), HD, 0, stream>>>(
-        (const float*)qmean, (const float*)tok_ref, (const uint32_t*)cand_bits,
-        (int8_t*)gcen8, (float*)gcens, (float*)gref, (uint32_t*)gbits, NQ, NPAD, NG, W);
-    // pass 1 has no partial state, so it may split further to keep the 16-bit bins from overflowing
-    const int nsplit1 = max(nsplit, (NTB + P1_MAX_TILES * HIST_STRIDE - 1) / (P1_MAX_TILES * HIST_STRIDE));
-    dim3 grid1(grid.x, nsplit1, B * H);
-    sol_token_tiles_kernel<<<dim3(grid.x, B * H), 128, 0, stream>>>(   // (CTAs of 64 groups, B*H)
-        (const uint32_t*)gbits, (uint16_t*)tok_tiles, (int32_t*)tok_tilecnt, NG, NTB, W);
-    cudaMemsetAsync(tok_hist, 0, (size_t)B * H * NG * NB * sizeof(uint32_t), stream);
-    cudaMemsetAsync(tok_cnt, 0, (size_t)B * H * NG * sizeof(int32_t), stream);
-#define SOLT_ARGS                                                                          \
-    (const int8_t*)gcen8, (const float*)gcens, (const int8_t*)kiP, (const float2*)ksb,     \
-    (const int8_t*)vTi, (const uint32_t*)gbits, (const uint16_t*)tok_tiles,               \
-    (const int32_t*)tok_tilecnt,                                                           \
-    (const float*)gref, (uint32_t*)tok_hist, (uint32_t*)tok_idx, (int32_t*)tok_cnt,        \
-    (__nv_bfloat16*)part_o, (float*)part_m, (float*)part_l,                                \
-    Tp, NG, NTB, n_tok, tail, NQ, sink_q_start, sink_q_end, scale_log2
-    sol_token_kernel<1><<<grid1, NTHREADS, s1, stream>>>(SOLT_ARGS);
-    sol_token_kernel<2><<<grid, NTHREADS, s2, stream>>>(SOLT_ARGS);
-#undef SOLT_ARGS
-    sol_token_sort_kernel<<<dim3(NG, B * H), NTOK_MAX, 0, stream>>>((uint32_t*)tok_idx, (const int32_t*)tok_cnt, NG, n_tok);
-    sol_token_merge_kernel<<<dim3(NQ, B * H), HD, 0, stream>>>(
-        (const __nv_bfloat16*)part_o, (const float*)part_m, (const float*)part_l,
-        (__nv_bfloat16*)o_part, (float*)m_part, (float*)l_part, NQ, NG, nsplit);
+void augment(Workspace w, Routing r, cudaStream_t stream) {
+    int groups = w.groups(), tiles = (groups+63)/64, splits = token_splits(groups);
+    dim3 grouped(groups,w.heads());
+    group_queries<<<grouped,D,0,stream>>>(w);
+    union_tiles<<<dim3(tiles,w.heads()),threads,0,stream>>>(w);
+    size_t rows = size_t(groups)*w.heads();
+    cudaMemsetAsync(w.get<void>(tokHist),0,rows*bins*sizeof(unsigned),stream);
+    cudaMemsetAsync(w.get<void>(tokCnt),0,rows*sizeof(int32_t),stream);
+    int count_splits = std::max(splits,(w.blocks+1022)/1023);
+    token_tiles<true><<<dim3(tiles,count_splits,w.heads()),threads,2*tile_bytes+BLOCK*bins*2,stream>>>(w,r);
+    token_tiles<false><<<dim3(tiles,splits,w.heads()),threads,4*tile_bytes,stream>>>(w,r);
+    sort_tokens<<<grouped,NTOK_MAX,0,stream>>>(w);
+    merge<<<dim3(w.blocks,w.heads()),D,0,stream>>>(w,splits);
+}
 }

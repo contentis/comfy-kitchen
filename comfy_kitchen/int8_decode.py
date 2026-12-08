@@ -1,4 +1,3 @@
-"""Paged CK integer attention over a growing, fixed-capacity decode prefix."""
 import torch
 
 if torch.version.hip:
@@ -10,60 +9,42 @@ else:
 
 
 def is_available(device: torch.device | None = None) -> bool:
-    """Return whether the native growing INT8 cache supports this device."""
-    if device is not None and device.type != "cuda":
+    if (device is not None and device.type != "cuda") or not torch.cuda.is_available():
         return False
-    if not torch.cuda.is_available():
+    if not backend._EXT_AVAILABLE or not all(hasattr(backend._C, name) for name in ("_int8_decode", "_int8_decode_update")):
         return False
-    return (
-        backend._EXT_AVAILABLE
-        and hasattr(backend._C, "_int8_decode_update")
-        and hasattr(backend._C, "_int8_decode")
-        and (backend.has_wmma() if torch.version.hip else torch.cuda.get_device_capability(device) >= (8, 0))
-    )
+    return backend.has_wmma() if torch.version.hip else torch.cuda.get_device_capability(device) >= (8, 0)
+
+
+def _call(name, tensors, option, device):
+    args = [wrap_for_dlpack(tensor) for tensor in tensors]
+    getattr(backend._C, name)(*args, option, torch.cuda.current_stream(device).cuda_stream)
 
 
 class Int8DecodeCache:
     def __init__(self, batch, heads, capacity, device):
-        page_size = 512
-        pages = (capacity + page_size - 1) // page_size
-        self.key = torch.zeros((batch, pages, heads, page_size, 256), dtype=torch.int8, device=device)
-        self.value = torch.empty((batch, pages, heads, 256, page_size), dtype=torch.int8, device=device)
-        self.key_scale = torch.empty((batch, pages, heads, page_size // 64 * 4), dtype=torch.float32, device=device)
-        self.value_scale = torch.empty((batch, pages, heads, 256), dtype=torch.float32, device=device)
+        shape = (batch, (capacity + 511) // 512, heads)
+        self.key = torch.zeros((*shape, 512, 256), device=device, dtype=torch.int8)
+        self.value = self.key.new_empty((*shape, 256, 512))
+        self.key_scale = self.key.new_empty((*shape, 32), dtype=torch.float32)
+        self.value_scale = self.key_scale.new_empty((*shape, 256))
 
     def update(self, key, value, length, initialize=False):
-        """Refresh the last two pages, or initialize the prefix. length is one CUDA int64.
-
-        All batches share the length. After initialization the committed length may
-        advance by at most one page per call. BF16 sources are [B,H,rows,256].
-        Initialization reads the full prefix. Updates can instead read a page-aligned
-        circular source: absolute row i lives at i % rows. The caller must retain both
-        pages being refreshed, including through speculative writes and rollback.
-        """
-        backend._C._int8_decode_update(
-            *map(wrap_for_dlpack, (key, value, self.key, self.value, self.key_scale, self.value_scale, length)),
-            initialize, torch.cuda.current_stream(key.device).cuda_stream)
+        _call("_int8_decode_update",
+              (key, value, self.key, self.value, self.key_scale, self.value_scale, length),
+              initialize, key.device)
 
     def attend(self, query, length):
-        """BF16 query [B,H,S,256]; return [B,S,H*256] and natural-log LSE [B,H,S].
-
-        Every query attends the same committed prefix. The caller merges the current
-        causal/tree rows separately, preserving speculative rollback semantics.
-        """
         batch, heads, seq, dim = query.shape
-        kv_heads = self.key.shape[2]
-        rows = heads // kv_heads * seq
-        q = query.reshape(batch, kv_heads, rows, dim).contiguous()
+        _, pages, kv_heads = self.key.shape[:3]
+        q = query.reshape(batch, kv_heads, -1, dim).contiguous()
         qi = torch.empty_like(q, dtype=torch.int8)
-        qs = torch.empty((batch, kv_heads, 64), dtype=torch.float32, device=q.device)
-        splits = self.key.shape[1] * (8 if torch.version.hip else 1)
-        partial = torch.empty((batch, splits, kv_heads, rows, dim), dtype=q.dtype, device=q.device)
-        lse = torch.empty(partial.shape[:-1], dtype=torch.float32, device=q.device)
-        out = torch.empty((batch, seq, heads * dim), dtype=q.dtype, device=q.device)
-        out_lse = torch.empty((batch, heads, seq), dtype=torch.float32, device=q.device)
-        backend._C._int8_decode(
-            *map(wrap_for_dlpack, (q, qi, qs, self.key, self.value, self.key_scale, self.value_scale,
-                                       length, partial, lse, out, out_lse)),
-            seq, torch.cuda.current_stream(q.device).cuda_stream)
-        return out, out_lse
+        qs = q.new_empty((batch, kv_heads, 64), dtype=torch.float32)
+        split_shape = (batch, pages * (8 if torch.version.hip else 1), kv_heads, q.size(2))
+        partial = q.new_empty((*split_shape, dim))
+        partial_lse = qs.new_empty(split_shape)
+        result = q.new_empty((batch, seq, heads * dim))
+        lse = qs.new_empty((batch, heads, seq))
+        _call("_int8_decode", (q, qi, qs, self.key, self.value, self.key_scale, self.value_scale,
+                               length, partial, partial_lse, result, lse), seq, q.device)
+        return result, lse

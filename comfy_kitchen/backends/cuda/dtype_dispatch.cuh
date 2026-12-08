@@ -1,219 +1,79 @@
-/*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
+// SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
-
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <utility>
 
 namespace comfy {
+enum : int {
+    DTYPE_CODE_FLOAT32 = 0,
+    DTYPE_CODE_FLOAT16 = 1,
+    DTYPE_CODE_BFLOAT16 = 2,
+    DTYPE_CODE_FLOAT8_E4M3FN = 5,
+    DTYPE_CODE_FLOAT8_E5M2 = 6,
+};
 
-// =============================================================================
-// Dtype Code Constants
-// These MUST match the Python DTYPE_CODE_TO_DTYPE in:
-//   comfy_kitchen/backends/eager/quantization.py
-// =============================================================================
+template<class T> struct DTypeIdentity { using type = T; };
+template<int Code> struct DTypeMap;
+template<> struct DTypeMap<0> : DTypeIdentity<float> {};
+template<> struct DTypeMap<1> : DTypeIdentity<half> {};
+template<> struct DTypeMap<2> : DTypeIdentity<nv_bfloat16> {};
 
-// Standard floating point types
-constexpr int DTYPE_CODE_FLOAT32 = 0;
-constexpr int DTYPE_CODE_FLOAT16 = 1;
-constexpr int DTYPE_CODE_BFLOAT16 = 2;
+template<int Code> struct FP8DTypeMap;
+template<> struct FP8DTypeMap<5> : DTypeIdentity<__nv_fp8_e4m3> {};
+template<> struct FP8DTypeMap<6> : DTypeIdentity<__nv_fp8_e5m2> {};
 
-// FP8 types
-constexpr int DTYPE_CODE_FLOAT8_E4M3FN = 5;
-constexpr int DTYPE_CODE_FLOAT8_E5M2 = 6;
-
-// =============================================================================
-// Type Mappings
-// =============================================================================
-
-// Type mapping for input dtype codes
-template<int DTypeCode> struct DTypeMap;
-
-template<> struct DTypeMap<DTYPE_CODE_FLOAT32> { using type = float; };
-template<> struct DTypeMap<DTYPE_CODE_FLOAT16> { using type = half; };
-template<> struct DTypeMap<DTYPE_CODE_BFLOAT16> { using type = nv_bfloat16; };
-
-// Type mapping for FP8 output dtype codes
-template<int DTypeCode> struct FP8DTypeMap;
-
-template<> struct FP8DTypeMap<DTYPE_CODE_FLOAT8_E4M3FN> { using type = __nv_fp8_e4m3; };
-template<> struct FP8DTypeMap<DTYPE_CODE_FLOAT8_E5M2> { using type = __nv_fp8_e5m2; };
-
-// =============================================================================
-// Runtime Dtype Code to CUDA Type Conversion
-// =============================================================================
-
-inline cudaDataType_t dtype_code_to_cuda_type(int dtype_code) {
-    switch (dtype_code) {
-        case DTYPE_CODE_FLOAT32: return CUDA_R_32F;
-        case DTYPE_CODE_FLOAT16: return CUDA_R_16F;
-        case DTYPE_CODE_BFLOAT16: return CUDA_R_16BF;
-        default:
-            throw std::runtime_error(
-                "Unsupported dtype code for CUDA type: " + std::to_string(dtype_code));
-    }
+inline cudaDataType_t dtype_code_to_cuda_type(int code) {
+    constexpr cudaDataType_t types[]{CUDA_R_32F, CUDA_R_16F, CUDA_R_16BF};
+    if (unsigned(code) < 3)
+        return types[code];
+    throw std::runtime_error("Unsupported dtype code for CUDA type: " + std::to_string(code));
 }
 
-} // namespace comfy
+template<template<int> class Map, int First, int... Rest, class F>
+decltype(auto) dispatch_type(int code, const char* error, F&& invoke) {
+    if (code == First)
+        return invoke(std::integral_constant<int, First>{});
+    if constexpr (sizeof...(Rest))
+        return dispatch_type<Map, Rest...>(code, error, std::forward<F>(invoke));
+    else
+        throw std::runtime_error(error + std::to_string(code));
+}
+}
 
-// Macro for dispatching based on a single input dtype code
-// Usage: DISPATCH_INPUT_DTYPE(dtype_code, InputType, { /* code using InputType */ });
-#define DISPATCH_INPUT_DTYPE(dtype_code, type_name, ...)                       \
-    [&] {                                                                       \
-        switch (dtype_code) {                                                   \
-            case comfy::DTYPE_CODE_FLOAT32: {                                   \
-                using type_name = float;                                        \
-                return __VA_ARGS__();                                           \
-            }                                                                   \
-            case comfy::DTYPE_CODE_FLOAT16: {                                   \
-                using type_name = half;                                         \
-                return __VA_ARGS__();                                           \
-            }                                                                   \
-            case comfy::DTYPE_CODE_BFLOAT16: {                                  \
-                using type_name = nv_bfloat16;                                  \
-                return __VA_ARGS__();                                           \
-            }                                                                   \
-            default:                                                            \
-                throw std::runtime_error(                                       \
-                    "Unsupported input dtype code: " +                          \
-                    std::to_string(dtype_code));                                \
-        }                                                                       \
-    }()
-
-// Macro for dispatching based on FP8 output dtype code
-// Usage: DISPATCH_FP8_OUTPUT_DTYPE(dtype_code, OutputType, { /* code using OutputType */ });
-#define DISPATCH_FP8_OUTPUT_DTYPE(dtype_code, type_name, ...)                  \
-    [&] {                                                                       \
-        switch (dtype_code) {                                                   \
-            case comfy::DTYPE_CODE_FLOAT8_E4M3FN: {                             \
-                using type_name = __nv_fp8_e4m3;                                \
-                return __VA_ARGS__();                                           \
-            }                                                                   \
-            case comfy::DTYPE_CODE_FLOAT8_E5M2: {                               \
-                using type_name = __nv_fp8_e5m2;                                \
-                return __VA_ARGS__();                                           \
-            }                                                                   \
-            default:                                                            \
-                throw std::runtime_error(                                       \
-                    "Unsupported FP8 output dtype code: " +                     \
-                    std::to_string(dtype_code));                                \
-        }                                                                       \
-    }()
-
-// Macro for nested dispatch on both input and FP8 output dtypes
-// Usage: DISPATCH_INPUT_FP8_OUTPUT_DTYPES(in_code, out_code, InputType, OutputType,
-//                                          { /* code using InputType and OutputType */ });
-#define DISPATCH_INPUT_FP8_OUTPUT_DTYPES(in_dtype_code, out_dtype_code,        \
-                                         in_type_name, out_type_name, ...)      \
-    DISPATCH_INPUT_DTYPE(in_dtype_code, in_type_name, [&] {                    \
-        return DISPATCH_FP8_OUTPUT_DTYPE(out_dtype_code, out_type_name,        \
-                                         __VA_ARGS__);                          \
+#define COMFY_DTYPE_CASES(map, codes, code, error, name, ...) \
+    ::comfy::dispatch_type<::comfy::map, COMFY_DTYPE_EXPAND codes>(code, error, [&](auto tag) { \
+        using name = typename ::comfy::map<decltype(tag)::value>::type; \
+        return __VA_ARGS__(); \
     })
-
-// Macro for dispatching only FP16/BF16 types (no FP32 support)
-// Usage: DISPATCH_HALF_DTYPE(dtype_code, HalfType, { /* code using HalfType */ });
-#define DISPATCH_HALF_DTYPE(dtype_code, type_name, ...)                        \
-    [&] {                                                                       \
-        switch (dtype_code) {                                                   \
-            case comfy::DTYPE_CODE_FLOAT16: {                                   \
-                using type_name = half;                                         \
-                return __VA_ARGS__();                                           \
-            }                                                                   \
-            case comfy::DTYPE_CODE_BFLOAT16: {                                  \
-                using type_name = nv_bfloat16;                                  \
-                return __VA_ARGS__();                                           \
-            }                                                                   \
-            default:                                                            \
-                throw std::runtime_error(                                       \
-                    "Unsupported dtype code (only FP16/BF16 supported): " +     \
-                    std::to_string(dtype_code));                                \
-        }                                                                       \
-    }()
-
-// Macro for dispatching FP32/FP16/BF16 types
-// Usage: DISPATCH_FP_DTYPE(dtype_code, FPType, { /* code using FPType */ });
-#define DISPATCH_FP_DTYPE(dtype_code, type_name, ...)                          \
-    [&] {                                                                       \
-        switch (dtype_code) {                                                   \
-            case comfy::DTYPE_CODE_FLOAT32: {                                   \
-                using type_name = float;                                        \
-                return __VA_ARGS__();                                           \
-            }                                                                   \
-            case comfy::DTYPE_CODE_FLOAT16: {                                   \
-                using type_name = half;                                         \
-                return __VA_ARGS__();                                           \
-            }                                                                   \
-            case comfy::DTYPE_CODE_BFLOAT16: {                                  \
-                using type_name = nv_bfloat16;                                  \
-                return __VA_ARGS__();                                           \
-            }                                                                   \
-            default:                                                            \
-                throw std::runtime_error(                                       \
-                    "Unsupported dtype code (only FP32/FP16/BF16 supported): " +\
-                    std::to_string(dtype_code));                                \
-        }                                                                       \
-    }()
-
-// Macro for nested dispatch on FP8 input and FP16/BF16 output dtypes
-// Usage: DISPATCH_FP8_INPUT_HALF_OUTPUT_DTYPES(in_code, out_code, InputType, OutputType,
-//                                               { /* code using InputType and OutputType */ });
-#define DISPATCH_FP8_INPUT_HALF_OUTPUT_DTYPES(in_dtype_code, out_dtype_code,   \
-                                               in_type_name, out_type_name, ...)    \
-    DISPATCH_FP8_OUTPUT_DTYPE(in_dtype_code, in_type_name, [&] {               \
-        return DISPATCH_HALF_DTYPE(out_dtype_code, out_type_name,              \
-                                   __VA_ARGS__);                                \
-    })
-
-// Macro for nested dispatch on FP8 input and FP32/FP16/BF16 output dtypes
-// Usage: DISPATCH_FP8_INPUT_FP_OUTPUT_DTYPES(in_code, out_code, InputType, OutputType,
-//                                            { /* code using InputType and OutputType */ });
-#define DISPATCH_FP8_INPUT_FP_OUTPUT_DTYPES(in_dtype_code, out_dtype_code,     \
-                                             in_type_name, out_type_name, ...) \
-    DISPATCH_FP8_OUTPUT_DTYPE(in_dtype_code, in_type_name, [&] {               \
-        return DISPATCH_FP_DTYPE(out_dtype_code, out_type_name,                \
-                                 __VA_ARGS__);                                  \
-    })
-
-// Macro for nested dispatch on FP16/BF16 input and FP32/FP16/BF16 freqs/output dtypes
-// Usage: DISPATCH_HALF_INPUT_FP_FREQS_DTYPES(in_code, freqs_code, InputType, FreqsType,
-//                                             { /* code using InputType and FreqsType */ });
-#define DISPATCH_HALF_INPUT_FP_FREQS_DTYPES(in_dtype_code, freqs_dtype_code,   \
-                                             in_type_name, freqs_type_name, ...)    \
-    DISPATCH_HALF_DTYPE(in_dtype_code, in_type_name, [&] {                     \
-        return DISPATCH_FP_DTYPE(freqs_dtype_code, freqs_type_name,            \
-                                 __VA_ARGS__);                                  \
-    })
-
-// Macro for turning a runtime bool into a compile-time constant, so a kernel
-// templated on it specializes both ways with no branch in the inner loop.
-// Usage: DISPATCH_BOOL(flag, kFlag, { /* code using kFlag as constexpr */ });
-#define DISPATCH_BOOL(value, const_name, ...)                                  \
-    [&] {                                                                       \
-        if (value) {                                                            \
-            constexpr bool const_name = true;                                   \
-            return __VA_ARGS__();                                               \
-        } else {                                                                \
-            constexpr bool const_name = false;                                  \
-            return __VA_ARGS__();                                               \
-        }                                                                       \
-    }()
-
+#define COMFY_DTYPE_EXPAND(...) __VA_ARGS__
+#define DISPATCH_INPUT_DTYPE(code, name, ...) \
+    COMFY_DTYPE_CASES(DTypeMap, (0,1,2), code, "Unsupported input dtype code: ", name, __VA_ARGS__)
+#define DISPATCH_FP_DTYPE(code, name, ...) \
+    COMFY_DTYPE_CASES(DTypeMap, (0,1,2), code, "Unsupported dtype code (only FP32/FP16/BF16 supported): ", name, __VA_ARGS__)
+#define DISPATCH_HALF_DTYPE(code, name, ...) \
+    COMFY_DTYPE_CASES(DTypeMap, (1,2), code, "Unsupported dtype code (only FP16/BF16 supported): ", name, __VA_ARGS__)
+#define DISPATCH_FP8_OUTPUT_DTYPE(code, name, ...) \
+    COMFY_DTYPE_CASES(FP8DTypeMap, (5,6), code, "Unsupported FP8 output dtype code: ", name, __VA_ARGS__)
+#define DISPATCH_INPUT_FP8_OUTPUT_DTYPES(in, out, I, O, ...) \
+    DISPATCH_INPUT_DTYPE(in, I, [&] { return DISPATCH_FP8_OUTPUT_DTYPE(out, O, __VA_ARGS__); })
+#define DISPATCH_FP8_INPUT_HALF_OUTPUT_DTYPES(in, out, I, O, ...) \
+    DISPATCH_FP8_OUTPUT_DTYPE(in, I, [&] { return DISPATCH_HALF_DTYPE(out, O, __VA_ARGS__); })
+#define DISPATCH_FP8_INPUT_FP_OUTPUT_DTYPES(in, out, I, O, ...) \
+    DISPATCH_FP8_OUTPUT_DTYPE(in, I, [&] { return DISPATCH_FP_DTYPE(out, O, __VA_ARGS__); })
+#define DISPATCH_HALF_INPUT_FP_FREQS_DTYPES(in, out, I, O, ...) \
+    DISPATCH_HALF_DTYPE(in, I, [&] { return DISPATCH_FP_DTYPE(out, O, __VA_ARGS__); })
+#define DISPATCH_BOOL(condition, flag, ...) \
+    ([&] { \
+        auto invoke = [&](auto value) { \
+            constexpr bool flag = decltype(value)::value; \
+            return __VA_ARGS__(); \
+        }; \
+        return (condition) ? invoke(std::true_type{}) : invoke(std::false_type{}); \
+    }())

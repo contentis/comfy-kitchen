@@ -3,65 +3,64 @@
 #include <stdexcept>
 
 namespace {
-// One CK integer-attention CTA per KV page/head. GQA groups occupy query rows.
-__global__ void int8_decode_pages(
-    int8_t* q, int8_t* k, int8_t* v, float* qs, float* ks, float* vs,
-    const int64_t* lengths, nv_bfloat16* partial, float* lse,
-    int heads, int rows, int pages, int page_size) {
-  const int b = blockIdx.z, page = blockIdx.x;
-  const int live = min(page_size, max(0, static_cast<int>(lengths[0]) - page * page_size));
-  if (!live) return;
-  const int64_t slab = (static_cast<int64_t>(b) * pages + page) * heads;
-  qk_int_sv_i8_attn_body<false, 64, 64, 16, 64, 256, DataType::kInt8,
-      QuantGranularity::kPerThread, QuantGranularity::kPerThread, float, false,
-      nv_bfloat16, ComputeUnit::kCudaCore, MaskMode::kNone, true, true, false,
-      false, true, false, uint32_t, true>(
-      q + static_cast<int64_t>(b) * heads * rows * 256,
-      k + slab * page_size * 256, v + slab * page_size * 256,
-      partial + slab * rows * 256, lse + slab * rows,
-      qs + b * heads * 64, ks + slab * (page_size / 64) * 4, vs + slab * 256,
-      nullptr, nullptr, 0, 0, 0, 0, 0, rows, live, 1,
-      0, 256, rows * 256, 0, 256, page_size * 256,
-      0, page_size * 256, page_size, 0, 256, rows * 256, 0.0625f, nullptr);
+constexpr int width = 256, tile = 64;
+struct Cache {
+    int8_t *q, *k, *v;
+    float *qs, *ks, *vs;
+    const int64_t* length;
+    nv_bfloat16* partial;
+    float* lse;
+    int heads, rows, pages, page_size;
+};
+__global__ void decode_page(Cache c) {
+    int page = blockIdx.x, batch = blockIdx.z;
+    int live = min(c.page_size, int(c.length[0])-page*c.page_size);
+    if (live <= 0) return;
+    int64_t slab = (int64_t(batch)*c.pages+page)*c.heads;
+    int qstride = c.rows*width, kstride = c.page_size*width;
+    qk_int_sv_i8_attn_body<false,tile,tile,16,tile,width,DataType::kInt8,
+        QuantGranularity::kPerThread,QuantGranularity::kPerThread,float,false,nv_bfloat16,
+        ComputeUnit::kCudaCore,MaskMode::kNone,true,true,false,false,true,false,uint32_t,true>(
+        c.q+int64_t(batch)*c.heads*qstride,c.k+slab*kstride,c.v+slab*kstride,
+        c.partial+slab*qstride,c.lse+slab*c.rows,c.qs+batch*c.heads*tile,
+        c.ks+slab*(c.page_size/16),c.vs+slab*width,nullptr,nullptr,
+        0,0,0,0,0,c.rows,live,1,0,width,qstride,0,width,kstride,0,kstride,c.page_size,
+        0,width,qstride,0.0625f,nullptr);
+}
+__global__ void merge_pages(Cache c,nv_bfloat16* output,float* lse,int seq) {
+    int row = blockIdx.x%c.rows, head = blockIdx.x/c.rows%c.heads;
+    int batch = blockIdx.x/(c.rows*c.heads), d = threadIdx.x;
+    int live = min(c.pages,int((c.length[0]+c.page_size-1)/c.page_size));
+    int64_t first = ((int64_t(batch)*c.pages)*c.heads+head)*c.rows+row;
+    int stride = c.heads*c.rows;
+    __shared__ float maximum;
+    if (!d) {
+        float peak = -INFINITY;
+        for (int p=0;p<live;++p) peak=fmaxf(peak,c.lse[first+int64_t(p)*stride]);
+        maximum=peak;
+    }
+    __syncthreads();
+    float denom=0, sum=0;
+    for (int p=0;p<live;++p) {
+        int64_t i=first+int64_t(p)*stride;
+        float w=exp2f(c.lse[i]-maximum);
+        denom+=w;
+        sum=fmaf(w,float(c.partial[i*width+d]),sum);
+    }
+    int groups=c.rows/seq, total_heads=c.heads*groups;
+    int h=head*groups+row/seq, token=row%seq;
+    output[((int64_t(batch)*seq+token)*total_heads+h)*width+d]=nv_bfloat16(denom>0?sum/denom:0);
+    if (!d) lse[(int64_t(batch)*total_heads+h)*seq+token]=
+        denom>0?(maximum+log2f(denom))*0.6931471805599453f:-INFINITY;
+}
 }
 
-// Merge page-local normalized outputs in their shared (uncentered) score domain.
-__global__ void int8_decode_combine(
-    const nv_bfloat16* partial, const float* lse, const int64_t* lengths,
-    nv_bfloat16* out, float* out_lse, int heads, int rows, int pages, int page_size, int seq) {
-  const int row = blockIdx.x % rows, h = blockIdx.x / rows % heads;
-  const int b = blockIdx.x / (heads * rows), d = threadIdx.x;
-  const int live_pages = (static_cast<int>(lengths[0]) + page_size - 1) / page_size;
-  const int64_t base = (static_cast<int64_t>(b) * pages * heads + h) * rows + row;
-  float m = -INFINITY;
-  for (int p = 0; p < live_pages; ++p)
-    m = fmaxf(m, lse[base + static_cast<int64_t>(p) * heads * rows]);
-  float sum = 0.0f, val = 0.0f;
-  for (int p = 0; p < live_pages; ++p) {
-    const int64_t offset = base + static_cast<int64_t>(p) * heads * rows;
-    const float w = exp2f(lse[offset] - m);
-    sum += w;
-    val = fmaf(w, __bfloat162float(partial[offset * 256 + d]), val);
-  }
-  const int groups = rows / seq, query_head = h * groups + row / seq, token = row % seq;
-  out[((static_cast<int64_t>(b) * seq + token) * heads * groups + query_head) * 256 + d] =
-      __float2bfloat16_rn(sum > 0 ? val / sum : 0.0f);
-  if (d == 0)
-    out_lse[(b * heads * groups + query_head) * seq + token] =
-        sum > 0 ? (m + log2f(sum)) * 0.6931471805599453f : -INFINITY;
-}
-}
-
-extern "C" void launch_int8_decode(
-    int8_t* q, int8_t* k, int8_t* v, float* qs, float* ks, float* vs, const int64_t* lengths,
-    void* partial, float* lse, void* out, float* out_lse,
-    int batch, int heads, int rows, int pages, int page_size, int seq, cudaStream_t stream) {
-  constexpr int smem = (64 + 64 + 64) * 256;
-  int8_decode_pages<<<dim3(pages, heads, batch), dim3(32, 4), smem, stream>>>(
-      q, k, v, qs, ks, vs, lengths, static_cast<nv_bfloat16*>(partial), lse, heads, rows, pages, page_size);
-  int8_decode_combine<<<batch * heads * rows, 256, 0, stream>>>(
-      static_cast<nv_bfloat16*>(partial), lse, lengths, static_cast<nv_bfloat16*>(out), out_lse,
-      heads, rows, pages, page_size, seq);
-  const auto error = cudaGetLastError();
-  if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+extern "C" void launch_int8_decode(int8_t* q,int8_t* k,int8_t* v,float* qs,float* ks,float* vs,
+    const int64_t* lengths,void* partial,float* lse,void* out,float* out_lse,
+    int batch,int heads,int rows,int pages,int page_size,int seq,cudaStream_t stream) {
+    Cache c{q,k,v,qs,ks,vs,lengths,static_cast<nv_bfloat16*>(partial),lse,heads,rows,pages,page_size};
+    decode_page<<<dim3(pages,heads,batch),dim3(32,4),3*tile*width,stream>>>(c);
+    merge_pages<<<batch*heads*rows,width,0,stream>>>(c,static_cast<nv_bfloat16*>(out),out_lse,seq);
+    auto status=cudaGetLastError();
+    if (status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
 }

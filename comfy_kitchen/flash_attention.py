@@ -1,134 +1,78 @@
-from __future__ import annotations
-
 import math
 
 import torch
 
-from .backends import cuda as _cuda_backend
+from .backends import cuda
 
-if getattr(torch.version, "hip", None):
-    from .backends import hip as _hip_backend
+if torch.version.hip:
+    from .backends import hip
 else:
-    _hip_backend = None
+    hip = None
 
-_MINIMUM_CAPABILITY = (8, 0)
+_cuda_backend = cuda
+_hip_backend = hip
 
 
 def is_available(device: torch.device | None = None) -> bool:
-    """Return whether flash attention decode is available on the requested device."""
-    if device is not None and device.type != "cuda":
-        return False
-    if not torch.cuda.is_available():
+    if (device is not None and device.type != "cuda") or not torch.cuda.is_available():
         return False
     if _hip_backend is not None:
-        # torch.cuda is the ROCm API here, and get_device_capability reports
-        # something SM-shaped for a gfx part, so the compute capability test
-        # below would wave AMD hardware through to a CUDA extension that never
-        # loaded. Ask the HIP backend instead, which answers for the process
-        # rather than for one device: its arch gates take the intersection over
-        # every visible device, the way int8 attention and the op registry do.
         return _hip_backend.flash_attention_decode_is_available()
-    if (
-        not _cuda_backend._EXT_AVAILABLE
-        or _cuda_backend._C is None
-        or not hasattr(_cuda_backend._C, "flash_attention_decode")
-    ):
-        return False
-    return torch.cuda.get_device_capability(device) >= _MINIMUM_CAPABILITY
+    return (_cuda_backend._EXT_AVAILABLE and hasattr(_cuda_backend._C, "flash_attention_decode")
+            and torch.cuda.get_device_capability(device) >= (8, 0))
 
 
 def _num_splits(batch_heads: int, kv_capacity: int, multiprocessors: int, block_n: int) -> int:
-    blocks = (kv_capacity + block_n - 1) // block_n
-    max_splits = min(32, multiprocessors * 2, blocks)
-    best = 0.0
-    efficiencies = []
-    for splits in range(1, max_splits + 1):
-        eligible = splits == 1 or math.ceil(blocks / splits) != math.ceil(
-            blocks / (splits - 1)
-        )
-        efficiency = batch_heads * splits / (multiprocessors * 2)
-        efficiency = efficiency / math.ceil(efficiency) if eligible else 0.0
-        efficiencies.append(efficiency)
-        best = max(best, efficiency)
-    return next(
-        splits
-        for splits, efficiency in enumerate(efficiencies, 1)
-        if efficiency >= 0.85 * best
-    )
+    blocks = math.ceil(kv_capacity / block_n)
+    units = 2 * multiprocessors
+    candidates = {}
+    previous = None
+    for splits in range(1, min(32, units, blocks) + 1):
+        tiles = math.ceil(blocks / splits)
+        work = batch_heads * splits / units
+        candidates[splits] = work / math.ceil(work) if tiles != previous else 0
+        previous = tiles
+    threshold = 0.85 * max(candidates.values(), default=0)
+    return next(s for s, efficiency in candidates.items() if efficiency >= threshold)
 
 
-def flash_attention_decode(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, kv_lengths: torch.Tensor
-) -> torch.Tensor:
-    """Decode BF16 [batch, 1, heads, head_dim] queries over a fixed KV cache.
+def _cuda_run(name, tensors, *options):
+    stream = torch.cuda.current_stream(tensors[0].device).cuda_stream
+    args = [_cuda_backend._wrap_for_dlpack(x) for x in tensors]
+    getattr(_cuda_backend._C, name)(*args, *options, stream)
 
-    CUDA and HIP support head dimensions 64, 128 and 256.
-    """
-    batch, _, query_heads, head_dim = q.shape
-    _, kv_capacity, kv_heads, _ = k.shape
+
+def _decode_buffers(q, splits, rows, partial_shape):
+    lse = q.new_empty((rows,), dtype=torch.float32)
+    if splits == 1:
+        return lse, lse[:0], lse[:0]
+    return lse, lse.new_empty(partial_shape), lse.new_empty((*partial_shape, q.size(-1)))
+
+
+def flash_attention_decode(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+                           kv_lengths: torch.Tensor) -> torch.Tensor:
+    b, _, h, d = q.shape
+    _, capacity, kh, _ = k.shape
     if not is_available(q.device):
-        raise RuntimeError(
-            "flash_attention_decode requires the HIP extension on an AMD device "
-            "with bf16 support (RDNA3 or newer)"
-            if _hip_backend is not None
-            else "flash_attention_decode requires the CUDA extension on SM80 or newer"
-        )
-
-    groups = query_heads // kv_heads
-    query = (
-        q.reshape(batch, kv_heads, groups, head_dim)
-        .transpose(1, 2)
-        .reshape(batch * groups, kv_heads, head_dim)
-    )
-    output = torch.empty_like(query)
-    # Match the CUDA split-KV tile width; HIP uses the same estimate for every head size.
-    block_n = 128 if _hip_backend is not None else {64: 256, 128: 128, 256: 64}.get(head_dim, 128)
-    num_splits = _num_splits(
-        batch * kv_heads,
-        kv_capacity,
-        torch.cuda.get_device_properties(q.device).multi_processor_count,
-        block_n,
-    )
-    softmax_lse = torch.empty(batch * kv_heads * groups, dtype=torch.float32, device=q.device)
-    if num_splits > 1:
-        softmax_lse_accum = torch.empty(
-            num_splits, batch, kv_heads, groups, dtype=torch.float32, device=q.device
-        )
-        output_accum = torch.empty(
-            num_splits,
-            batch,
-            kv_heads,
-            groups,
-            head_dim,
-            dtype=torch.float32,
-            device=q.device,
-        )
-    else:
-        softmax_lse_accum = output_accum = softmax_lse[:0]
+        platform = ("the HIP extension on an AMD device with bf16 support (RDNA3 or newer)"
+                    if _hip_backend is not None else "the CUDA extension on SM80 or newer")
+        raise RuntimeError(f"flash_attention_decode requires {platform}")
+    groups = h // kh
+    query = q.reshape(b, kh, groups, d).permute(0, 2, 1, 3).reshape(b * groups, kh, d)
+    result = torch.empty_like(query)
+    block = {64: 256, 256: 64}.get(d, 128) if _hip_backend is None else 128
+    sms = torch.cuda.get_device_properties(q.device).multi_processor_count
+    splits = _num_splits(b * kh, capacity, sms, block)
+    args = (query, k, v, kv_lengths, result, *_decode_buffers(q, splits, b * h, (splits, b, kh, groups)))
     if _hip_backend is not None:
-        _hip_backend.flash_decode(
-            query, k, v, kv_lengths, output, softmax_lse, softmax_lse_accum, output_accum,
-            num_splits,
-        )
+        _hip_backend.flash_decode(*args, splits)
     else:
-        _cuda_backend._C.flash_attention_decode(
-            *map(
-                _cuda_backend._wrap_for_dlpack,
-                (query, k, v, kv_lengths, output, softmax_lse, softmax_lse_accum, output_accum),
-            ),
-            num_splits,
-            torch.cuda.current_stream(q.device).cuda_stream,
-        )
-    return output.view(batch, groups, kv_heads, head_dim).transpose(1, 2).reshape_as(q)
+        _cuda_run("flash_attention_decode", args, splits)
+    return result.reshape(b, groups, kh, d).permute(0, 2, 1, 3).reshape(q.shape)
 
 
-def flash_attention_decode_gqa_is_available(
-    device: torch.device | int | None = None, dtype: torch.dtype = torch.bfloat16
-) -> bool:
-    """Return whether flash_attention_decode_gqa and flash_attention_decode_tree_merge run
-    their native kernel on ``device`` for ``dtype`` inputs: BF16, head_dim 256, the CUDA
-    extension on SM80 or newer or the HIP extension on RDNA3 or newer. Both functions
-    otherwise compute the same result in torch."""
+def flash_attention_decode_gqa_is_available(device: torch.device | int | None = None,
+                                            dtype: torch.dtype = torch.bfloat16) -> bool:
     if dtype != torch.bfloat16:
         return False
     if isinstance(device, int):
@@ -140,138 +84,96 @@ def flash_attention_decode_gqa_is_available(
     return hasattr(_cuda_backend._C, "flash_attention_decode_gqa")
 
 
-def _hip_groups_per_pass(rows: int, head_dim: int) -> int:
-    # Mirrors groups_per_pass in ops/flash_decode.hip: the largest power of two up to 8
-    # (4 for head_dim 256) dividing the rows of one kv head.
-    gpp = 1
-    while gpp < (4 if head_dim == 256 else 8) and rows % (gpp * 2) == 0:
-        gpp *= 2
-    return gpp
+def _group_scores(q, k):
+    batch, heads, rows, dim = q.shape
+    kv_heads = k.size(1)
+    query = q.float().reshape(batch, kv_heads, heads // kv_heads * rows, dim)
+    scores = query @ k.float().transpose(-1, -2)
+    return scores.reshape(batch, heads, rows, k.size(-2)) * dim ** -0.5
+
+
+def _group_values(weights, v):
+    b, heads, rows, _ = weights.shape
+    kv_heads, dim = v.size(1), v.size(-1)
+    grouped = weights.reshape(b, kv_heads, heads // kv_heads * rows, v.size(-2))
+    return (grouped @ v.float()).reshape(b, heads, rows, dim)
+
+
+def _flatten_output(result):
+    return result.transpose(1, 2).flatten(2)
 
 
 def _decode_gqa_torch(q, k, v, kv_lengths, causal):
-    batch, heads, query_length, head_dim = q.shape
-    _, kv_heads, kv_capacity, _ = k.shape
-    groups = heads // kv_heads
-    scores = torch.matmul(q.float().reshape(batch, kv_heads, groups * query_length, head_dim),
-                          k.float().transpose(-1, -2)) * head_dim ** -0.5
-    # the kernels' kv_lengths clamp and bottom-right causal staircase, per (batch, row)
-    limit = kv_lengths.to(torch.int64).clamp(0, kv_capacity).view(batch, 1, 1)
+    scores = _group_scores(q, k)
+    rows, capacity = scores.shape[-2:]
+    end = kv_lengths.long().clamp(0, capacity)[:, None, None, None]
     if causal:
-        limit = limit - query_length + 1 + torch.arange(query_length, device=q.device)
-    limit = limit.expand(batch, 1, query_length).repeat(1, 1, groups).unsqueeze(-1)
-    scores.masked_fill_(torch.arange(kv_capacity, device=q.device) >= limit, float("-inf"))
+        end = end + torch.arange(1 - rows, 1, device=q.device)[:, None]
+    scores = scores.masked_fill(torch.arange(capacity, device=q.device) >= end, -torch.inf)
     lse = scores.logsumexp(-1)
-    # an empty range (no slot) is written as zeros, not 0/0
-    probs = torch.exp(scores - lse.masked_fill(lse == float("-inf"), 0.0).unsqueeze(-1))
-    out = torch.matmul(probs, v.float()).view(batch, kv_heads, groups, query_length, head_dim)
-    return (out.permute(0, 3, 1, 2, 4).reshape(batch, query_length, heads * head_dim).to(q.dtype),
-            lse.view(batch, heads, query_length))
+    weights = (scores - torch.where(lse == -torch.inf, 0, lse)[..., None]).exp()
+    return _flatten_output(_group_values(weights, v)).to(q.dtype), lse
 
 
-def flash_attention_decode_gqa(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, kv_lengths: torch.Tensor, return_lse: bool = False,
-    causal: bool = True,
-) -> torch.Tensor:
-    """GQA decode attention for q [B, H, S, D] over k/v [B, Hk, capacity, D].
+def _hip_groups_per_pass(rows, dim):
+    limit = 4 if dim == 256 else 8
+    return min((rows & -rows) or limit, limit)
 
-    Causal: query row j of batch b attends cache slots < kv_lengths[b] - S + j + 1 (the
-    speculative verify staircase; S == 1 is plain decode). Otherwise every row attends slots <
-    kv_lengths[b], which is how a verify tree reads its committed prefix. Returns
-    [B, S, H*D], with the fp32 log-sum-exp of the scaled scores [B, H, S] as a second value
-    when return_lse. BF16 head_dim 256 runs the CUDA or HIP kernel; anything else the same
-    computation in torch."""
-    batch, heads, query_length, head_dim = q.shape
-    _, kv_heads, kv_capacity, _ = k.shape
-    if head_dim != 256 or not flash_attention_decode_gqa_is_available(q.device, q.dtype):
-        output, softmax_lse = _decode_gqa_torch(q, k, v, kv_lengths, causal)
-        if return_lse:
-            return output, softmax_lse
-        return output
-    output = torch.empty((batch, query_length, heads * head_dim), dtype=q.dtype, device=q.device)
-    multiprocessors = torch.cuda.get_device_properties(q.device).multi_processor_count
-    rows = batch * heads * query_length
-    softmax_lse = torch.empty(rows, dtype=torch.float32, device=q.device)
-    if _hip_backend is not None:
-        # The HIP kernel always runs the G*S rows of a kv head together, groups_per_pass rows
-        # per CTA.
-        per_head = heads // kv_heads * query_length
-        num_splits = _num_splits(
-            batch * kv_heads * (per_head // _hip_groups_per_pass(per_head, head_dim)),
-            kv_capacity, multiprocessors, 128)
+
+def flash_attention_decode_gqa(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+                               kv_lengths: torch.Tensor, return_lse: bool = False,
+                               causal: bool = True) -> torch.Tensor:
+    b, h, s, d = q.shape
+    if d != 256 or not flash_attention_decode_gqa_is_available(q.device, q.dtype):
+        out, lse = _decode_gqa_torch(q, k, v, kv_lengths, causal)
     else:
-        # S == 1 folds the group heads into query rows (one pass over K/V per kv head), so the
-        # kernel then runs kv_heads CTAs per split rather than heads.
-        num_splits = _num_splits(
-            batch * (kv_heads if query_length == 1 else heads), kv_capacity, multiprocessors, 64)
-    if num_splits > 1:
-        softmax_lse_accum = torch.empty(num_splits * rows, dtype=torch.float32, device=q.device)
-        output_accum = torch.empty(num_splits * rows * head_dim, dtype=torch.float32, device=q.device)
-    else:
-        softmax_lse_accum = output_accum = softmax_lse[:0]
-    if _hip_backend is not None:
-        _hip_backend.flash_decode_gqa(
-            q, k, v, kv_lengths, output, softmax_lse, softmax_lse_accum, output_accum, num_splits,
-            causal)
-    else:
-        _cuda_backend._C.flash_attention_decode_gqa(
-            *map(
-                _cuda_backend._wrap_for_dlpack,
-                (q, k, v, kv_lengths, output, softmax_lse, softmax_lse_accum, output_accum),
-            ),
-            num_splits,
-            causal,
-            torch.cuda.current_stream(q.device).cuda_stream,
-        )
-    if return_lse:
-        return output, softmax_lse.view(batch, heads, query_length)
-    return output
+        kh, capacity = k.shape[1:3]
+        rows = b * h * s
+        if _hip_backend is not None:
+            head_rows = h // kh * s
+            grid = b * kh * (head_rows // _hip_groups_per_pass(head_rows, d))
+            block = 128
+        else:
+            grid, block = b * (kh if s == 1 else h), 64
+        sms = torch.cuda.get_device_properties(q.device).multi_processor_count
+        splits = _num_splits(grid, capacity, sms, block)
+        out = q.new_empty((b, s, h * d))
+        lse, lsbuf, outbuf = _decode_buffers(q, splits, rows, (splits * rows,))
+        args = (q, k, v, kv_lengths, out, lse, lsbuf, outbuf.flatten())
+        if _hip_backend is None:
+            _cuda_run("flash_attention_decode_gqa", args, splits, causal)
+        else:
+            _hip_backend.flash_decode_gqa(*args, splits, causal)
+        lse = lse.view(b, h, s)
+    return (out, lse) if return_lse else out
 
 
-def _tree_merge_torch(out, lse, q, k, v, mask, merged):
-    batch, heads, rows, head_dim = q.shape
-    groups = heads // k.shape[1]
-    kf = k.float().repeat_interleave(groups, dim=1)
-    vf = v.float().repeat_interleave(groups, dim=1)
-    scores = torch.matmul(q.float(), kf.transpose(-1, -2)) * head_dim ** -0.5  # [B, H, row, t]
-    allowed = (mask.view(rows, 1) >> torch.arange(rows, device=q.device)) & 1
-    scores.masked_fill_(allowed == 0, float("-inf"))
-    m = torch.maximum(lse, scores.amax(-1))
-    w_flash = torch.exp(lse - m)
-    w = torch.exp(scores - m.unsqueeze(-1))
-    denom = w_flash + w.sum(-1)
-    acc = out.view(batch, rows, heads, head_dim).transpose(1, 2).float() * w_flash.unsqueeze(-1)
-    acc = acc + torch.matmul(w, vf)
-    merged.copy_((acc / denom.unsqueeze(-1)).transpose(1, 2).reshape(batch, rows, heads * head_dim))
-    return merged
-
-
-def flash_attention_decode_tree_merge(
-    out: torch.Tensor, lse: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
-    mask: torch.Tensor, merged: torch.Tensor,
-) -> torch.Tensor:
-    """Fold a verify tree's own rows into a prefix-only decode result.
-
-    ``out`` [B, S, H*D] and ``lse`` [B, H, S] come from flash_attention_decode_gqa over the
-    committed prefix with causal=False; q [B, H, S, D] and k/v [B, Hk, S, D] are the verify
-    rows' own rotated query/key/value, and mask [S] int32 the rows each row attends inside the
-    step (bit t = row t, including itself). Writes and returns ``merged`` [B, S, H*D]."""
-    if q.shape[-1] != 256 or not flash_attention_decode_gqa_is_available(q.device, q.dtype):
-        return _tree_merge_torch(out, lse, q, k, v, mask, merged)
-    if _hip_backend is not None:
-        _hip_backend.flash_decode_tree_merge(out, lse, q, k, v, mask, merged)
+def flash_attention_decode_tree_merge(out: torch.Tensor, lse: torch.Tensor, q: torch.Tensor,
+                                       k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor,
+                                       merged: torch.Tensor) -> torch.Tensor:
+    if q.size(-1) == 256 and flash_attention_decode_gqa_is_available(q.device, q.dtype):
+        args = (out, lse, q, k, v, mask, merged)
+        if _hip_backend is None:
+            _cuda_run("flash_attention_decode_tree_merge", args)
+        else:
+            _hip_backend.flash_decode_tree_merge(*args)
         return merged
-    _cuda_backend._C.flash_attention_decode_tree_merge(
-        *map(_cuda_backend._wrap_for_dlpack, (out, lse, q, k, v, mask, merged)),
-        torch.cuda.current_stream(q.device).cuda_stream,
-    )
-    return merged
+
+    scores = _group_scores(q, k)
+    rows = q.size(2)
+    visible = mask.view(rows, 1).bitwise_and(1 << torch.arange(rows, device=q.device))
+    scores = scores.masked_fill(visible == 0, -torch.inf)
+    pivot = torch.maximum(lse, scores.amax(dim=-1))
+    prefix = (lse - pivot).exp()
+    local = (scores - pivot[..., None]).exp()
+    old = out.unflatten(-1, (q.size(1), q.size(-1))).transpose(1, 2).float()
+    total = old * prefix[..., None] + _group_values(local, v)
+    result = total / (prefix + local.sum(-1))[..., None]
+    return merged.copy_(_flatten_output(result))
 
 
-def flash_attention_decode_step_merge(
-    out: torch.Tensor, lse: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
-    merged: torch.Tensor,
-) -> torch.Tensor:
-    """Fold the current step's rows causally into a prefix-only decode result."""
-    mask = (1 << torch.arange(1, q.shape[2] + 1, device=q.device, dtype=torch.int32)) - 1
-    return flash_attention_decode_tree_merge(out, lse, q, k, v, mask, merged)
+def flash_attention_decode_step_merge(out: torch.Tensor, lse: torch.Tensor, q: torch.Tensor,
+                                       k: torch.Tensor, v: torch.Tensor,
+                                       merged: torch.Tensor) -> torch.Tensor:
+    bits = torch.arange(q.size(2), device=q.device, dtype=torch.int32)
+    return flash_attention_decode_tree_merge(out, lse, q, k, v, (2 << bits) - 1, merged)

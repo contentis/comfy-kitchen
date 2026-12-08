@@ -1,80 +1,59 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025 Comfy Org. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
-//
-// memmove for device memory: the source and destination ranges may overlap.
-//
-// Blocks take tickets in the order they start and walk 64 KiB chunks towards
-// the overlap: from the low end when moving down, from the high end when
-// moving up. A block reads its chunk into registers, flags the chunk as read,
-// then waits for the flags of the source chunks its write lands on. Those
-// chunks hold earlier tickets, so their blocks are already running and the
-// wait cannot deadlock, whatever the grid size.
 #include <cuda_runtime.h>
+#include <cuda/atomic>
 #include <cstdint>
 
 namespace {
+constexpr int threads = 256, vectors = 16;
+constexpr int page = threads * vectors;
+constexpr int bytes_per_page = page * sizeof(uint4);
+using Flag = cuda::atomic_ref<int, cuda::thread_scope_device>;
 
-constexpr int kThreads = 256;
-constexpr int kVecs = 16;
-constexpr int64_t kChunk = int64_t(kThreads) * kVecs * 16;
-
-// flags[0:nchunks] are the per-chunk read flags, flags[nchunks] the ticket counter.
-__global__ void memmove_kernel(
-    uint8_t* dst, const uint8_t* src, int64_t nbytes, int64_t nchunks,
-    int window, bool backward, int* flags)
-{
-    __shared__ int ticket;
-    if (threadIdx.x == 0)
-        ticket = atomicAdd(flags + nchunks, 1);
-    __syncthreads();
-    const int64_t chunk = backward ? nchunks - 1 - ticket : ticket;
-    const int64_t base = chunk * kChunk;
-
-    uint4 v[kVecs];
-#pragma unroll
-    for (int i = 0; i < kVecs; ++i) {
-        const int64_t off = base + (int64_t(i) * kThreads + threadIdx.x) * 16;
-        if (off < nbytes)
-            v[i] = *reinterpret_cast<const uint4*>(src + off);
-    }
-    __threadfence();
-    __syncthreads();
-    if (threadIdx.x == 0)
-        atomicExch(flags + chunk, 1);
-
-    for (int i = threadIdx.x; i < window; i += kThreads) {
-        const int64_t other = backward ? chunk + 1 + i : chunk - 1 - i;
-        if (other < 0 || other >= nchunks)
-            break;
-        while (*reinterpret_cast<volatile int*>(flags + other) == 0) {}
+__global__ void move_overlap(uint4* dest, const uint4* src, int64_t count,
+                             int* flags, int pages, int64_t displacement) {
+    __shared__ int index;
+    if (!threadIdx.x) {
+        int ticket = Flag(flags[pages]).fetch_add(1, cuda::memory_order_relaxed);
+        index = displacement > 0 ? pages - 1 - ticket : ticket;
     }
     __syncthreads();
-    __threadfence();
-
+    int64_t first = int64_t(index) * page;
+    uint4 data[vectors];
 #pragma unroll
-    for (int i = 0; i < kVecs; ++i) {
-        const int64_t off = base + (int64_t(i) * kThreads + threadIdx.x) * 16;
-        if (off < nbytes)
-            *reinterpret_cast<uint4*>(dst + off) = v[i];
+    for (int j = 0; j < vectors; ++j) {
+        int64_t i = first + threadIdx.x + j * threads;
+        if (i < count) data[j] = src[i];
+    }
+    __syncthreads();
+    if (!threadIdx.x) {
+        Flag(flags[index]).store(1, cuda::memory_order_release);
+        int64_t begin = max(int64_t(0), first + displacement);
+        int64_t end = min(count, min(first + page, count) + displacement);
+        // Only wait for pages intersecting this write's destination in source coordinates.
+        for (int64_t p = begin / page; begin < end && p <= (end - 1) / page; ++p)
+            if (p != index)
+                while (!Flag(flags[p]).load(cuda::memory_order_acquire)) {}
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < vectors; ++j) {
+        int64_t i = first + threadIdx.x + j * threads;
+        if (i < count) dest[i] = data[j];
     }
 }
-
-}  // namespace
-
-// flags: zeroed int32 scratch of memmove_flag_count(nbytes) entries.
-extern "C" int64_t memmove_flag_count(int64_t nbytes) {
-    return (nbytes + kChunk - 1) / kChunk + 1;
 }
 
-extern "C" void launch_memmove(void* dst, const void* src, int64_t nbytes, void* flags, cudaStream_t stream) {
-    auto* d = static_cast<uint8_t*>(dst);
-    const auto* s = static_cast<const uint8_t*>(src);
-    const bool backward = d > s;
-    const int64_t shift = backward ? d - s : s - d;
-    if (nbytes == 0 || shift == 0)
-        return;
-    const int64_t nchunks = (nbytes + kChunk - 1) / kChunk;
-    const int window = shift < nbytes ? static_cast<int>((shift + kChunk - 1) / kChunk) : 0;
-    memmove_kernel<<<nchunks, kThreads, 0, stream>>>(
-        d, s, nbytes, nchunks, window, backward, static_cast<int*>(flags));
+extern "C" int64_t memmove_flag_count(int64_t bytes) {
+    return 1 + (bytes + bytes_per_page - 1) / bytes_per_page;
+}
+
+extern "C" void launch_memmove(void* dst, const void* src, int64_t bytes,
+                               void* flags, cudaStream_t stream) {
+    if (bytes == 0 || dst == src) return;
+    auto delta = int64_t(reinterpret_cast<uintptr_t>(dst) - reinterpret_cast<uintptr_t>(src));
+    int pages = memmove_flag_count(bytes) - 1;
+    move_overlap<<<pages, threads, 0, stream>>>(
+        static_cast<uint4*>(dst), static_cast<const uint4*>(src), bytes / sizeof(uint4),
+        static_cast<int*>(flags), pages, delta / int64_t(sizeof(uint4)));
 }
