@@ -26,14 +26,15 @@ def replace(gm):
     return True
 
 
-def prepare(monkeypatch, model, rewrite=replace, provider=None):
+def prepare(monkeypatch, model, rewrite=replace, provider=None, *, signature=None, matches=None):
     trace = Mock(side_effect=lambda m, variant: RegionTracer().trace(m))
     rule = Region(
         ("default",),
         lambda m, x: "default" if m.enabled else None,
         trace,
         rewrite,
-        lambda m: m.offset.shape,
+        signature or (lambda m: m.offset.shape),
+        matches=matches,
     )
     entry = SimpleNamespace(load=lambda: lambda model: {k: rule for k, _ in model.named_children()})
     entries = SimpleNamespace(select=lambda **kwargs: [entry])
@@ -176,3 +177,28 @@ def test_cleanup_after_body_exception(monkeypatch):
         assert model(torch.tensor(1.0)) == 2
         with plan.activate():
             assert model(torch.tensor(1.0)) == -2
+
+
+@torch.inference_mode()
+def test_fast_guard_checks_live_structure_without_rebuilding_signature(monkeypatch):
+    model = torch.nn.Sequential(Block(), Block()).eval()
+    signature = Mock(side_effect=lambda m: m.offset.shape)
+    matches = Mock(side_effect=lambda m, saved: m.offset.shape == saved)
+    plan, trace = prepare(monkeypatch, model, signature=signature, matches=matches)
+    assert trace.call_count == 1
+    assert signature.call_count == 2
+
+    with plan.activate():
+        x = torch.ones(3)
+        torch.testing.assert_close(model[0](x), -2 * x)
+        # Replacing a parameter with the same shape keeps the live value.
+        model[0].offset = torch.nn.Parameter(torch.tensor(3.0))
+        torch.testing.assert_close(model[0](x[:2]), -4 * x[:2])
+        model[0].offset = torch.nn.Parameter(torch.ones(3))
+        torch.testing.assert_close(model[0](x), 2 * x)
+        torch.testing.assert_close(model[1](x), -2 * x)
+        model[1].enabled = False
+        torch.testing.assert_close(model[1](x), 2 * x)
+    assert matches.call_count == 4
+    assert signature.call_count == 2
+    assert trace.call_count == 1

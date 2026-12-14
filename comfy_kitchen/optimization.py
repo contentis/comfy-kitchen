@@ -33,6 +33,8 @@ class Region:
     """One trace per variant and structure. None from select means native execution.
 
     Include all non-module constants that affect the trace in signature.
+    Optional matches(module, saved_signature) can check those same assumptions
+    directly, without allocating a new signature on every invocation.
     The tracer must preserve the original call signature for every variant.
     """
 
@@ -41,6 +43,7 @@ class Region:
     trace: Callable
     rewrite: Callable
     signature: Callable
+    matches: Callable | None = None
 
 
 def try_weighted(layers, x, kernel):
@@ -85,18 +88,26 @@ def _build(module, rule, variant):
 def _dispatch(plan, module, rule, signature, variants):
     original = module.forward
     owner = weakref.ref(plan)
+    select = rule.select
+    matches = rule.matches
 
     def forward(*args, **kwargs):
+        active = _active.get()
         if (
-            _active.get() is not None
-            and _active.get() is owner()
+            active is not None
+            and active is owner()
             and not module.training
             and not torch.is_grad_enabled()
         ):
-            key = rule.select(module, *args, **kwargs)
-            fn = variants.get(key)
-            if fn is not None and rule.signature(module) == signature:
-                return fn(module, *args, **kwargs)
+            fn = variants.get(select(module, *args, **kwargs))
+            if fn is not None:
+                valid = (
+                    matches(module, signature)
+                    if matches is not None
+                    else rule.signature(module) == signature
+                )
+                if valid:
+                    return fn(module, *args, **kwargs)
         return original(*args, **kwargs)
 
     return forward
