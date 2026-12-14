@@ -6,6 +6,7 @@ import weakref
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import cache, wraps
 from importlib import metadata
 from threading import Lock
 from collections.abc import Callable
@@ -34,6 +35,7 @@ class Region:
     """One trace per variant and structure. None from select means native execution.
 
     Include all non-module constants that affect the trace in signature.
+    Return NotImplemented from signature to leave this module native.
     Optional matches(module, saved_signature) can check those same assumptions
     directly, without allocating a new signature on every invocation.
     The tracer must preserve the original call signature for every variant.
@@ -111,6 +113,120 @@ def replace_calls(outputs, fn, args, *, before=None, pure=()):
 
     for old in outputs:
         erase(old)
+
+
+def fusion(pattern, *, guard):
+    """Match a pure, single-output tensor expression. Only the pattern is traced.
+
+    The guard and kernel take the pattern's positional inputs. A declined call
+    runs the pattern. Kernel errors propagate without replaying the operation.
+    """
+
+    @cache
+    def matcher():
+        from torch.fx.passes.utils.matcher_utils import SubgraphMatcher
+
+        graph = fx.Tracer().trace(pattern)
+        for node in graph.nodes:
+            if node.op == "placeholder" and node.users:
+                continue
+            if (
+                node.op == "output"
+                and isinstance(node.args[0], fx.Node)
+                and node.args[0].op != "placeholder"
+            ):
+                continue
+            name = getattr(node.target, "__name__", node.target)
+            if (
+                node.op not in ("call_function", "call_method")
+                or str(name).endswith("_")
+                or node.kwargs.get("inplace")
+                or "out" in node.kwargs
+            ):
+                raise ValueError("Fusion patterns must be pure expressions with one output")
+        return SubgraphMatcher(graph)
+
+    def decorate(kernel):
+        @wraps(kernel)
+        def dispatch(*args):
+            return kernel(*args) if guard(*args) else pattern(*args)
+
+        def rewrite(gm):
+            changed = False
+            # Work backwards so chained matches still refer to live inputs.
+            for match in reversed(matcher().match(gm.graph)):
+                (output,) = match.returning_nodes
+                nodes = {n for p, n in match.nodes_map.items() if p.op != "placeholder"}
+                # Never move a read across an intervening mutation or opaque call.
+                if not nodes or any(n is not output and n.next not in nodes for n in nodes):
+                    continue
+                args = tuple(match.placeholder_nodes)
+                if not all(isinstance(arg, fx.Node) for arg in args):
+                    continue
+                replace_calls([output], dispatch, args, pure={n.target for n in nodes})
+                changed = True
+            return changed
+
+        dispatch.rewrite = rewrite
+        return dispatch
+
+    return decorate
+
+
+_MODULE_FIELDS = vars(nn.Module()).keys() | {"forward"}
+
+
+def _simple_signature(module):
+    # State owned by the region itself needs explicit borrowing and tracing rules.
+    if module._parameters or module._buffers:
+        return NotImplemented
+    settings = tuple((k, type(v), v) for k, v in vars(module).items() if k not in _MODULE_FIELDS)
+    if any(t not in (int, float, str, bool, type(None)) for _, t, _ in settings):
+        return NotImplemented
+    return len(vars(module)), settings, layer_signature(module)
+
+
+def _simple_matches(module, saved):
+    size, settings, layers = saved
+    state = vars(module)
+    # Plan activation installs a temporary forward on this instance.
+    if len(state) != size + 1 or module._parameters or module._buffers:
+        return False
+    for name, cls, value in settings:
+        live = state.get(name, ...)
+        if type(live) is not cls or live != value:
+            return False
+    return layers_match(module, layers)
+
+
+def _simple_region(fusions):
+    def rewrite(gm):
+        changed = False
+        for fn in fusions:
+            changed |= fn.rewrite(gm)
+        return changed
+
+    return Region(
+        ("default",),
+        lambda module, *args, **kwargs: "default",
+        lambda module, variant: RegionTracer(leaves=(nn.Module,)).trace(module),
+        rewrite,
+        _simple_signature,
+        matches=_simple_matches,
+    )
+
+
+def _targets(model, rules):
+    """Expand exact class registrations once. Explicit paths take precedence."""
+    by_type = {cls: _simple_region(fns) for cls, fns in rules.items() if isinstance(cls, type)}
+    for path, rule in rules.items():
+        if isinstance(path, str) and path:
+            yield path, rule
+    if by_type:
+        for path, module in model.named_modules():
+            rule = by_type.get(type(module))
+            if rule is not None and path not in rules and not module.training:
+                yield path, rule
 
 
 def try_weighted(layers, x, kernel):
@@ -216,20 +332,26 @@ class OptimizationPlan:
 
 
 def optimize_model(model: nn.Module, *, plugin: str, weight_provider=None) -> OptimizationPlan:
-    """Prepare a plan from one named local distribution, without running model inputs."""
+    """Prepare a plan without sample inputs from one named local distribution.
+
+    The entry point maps exact module classes to lists of decorated fusions,
+    or explicit module paths to Region objects for specialized tracing.
+    """
     plan = OptimizationPlan(weight_provider)
     try:
         dist = metadata.distribution(plugin)
         (entry,) = dist.entry_points.select(group="comfy_kitchen.optimizers.v1", name="optimize")
-        targets = entry.load()(model)
+        targets = _targets(model, entry.load()(model))
         cache = {}
         # FX temporarily wraps Python functions during tracing.
         with _trace_lock:
-            for path, rule in targets.items():
+            for path, rule in targets:
                 module = model.get_submodule(path)
-                if not path or not isinstance(rule, Region) or "forward" in vars(module):
+                if not isinstance(rule, Region) or "forward" in vars(module):
                     continue
                 signature = rule.signature(module)
+                if signature is NotImplemented:
+                    continue
                 key = (id(rule), type(module), signature)
                 if key not in cache:
                     variants = {}

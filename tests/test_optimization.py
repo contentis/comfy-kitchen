@@ -237,3 +237,147 @@ def test_replace_calls_keeps_shared_inputs_and_unrelated_mutations():
     residual = torch.zeros_like(x)
     torch.testing.assert_close(gm(x, residual), forward(x, torch.zeros_like(x)))
     torch.testing.assert_close(residual, x)
+
+
+def _class_plan(monkeypatch, model, rules):
+    entry = SimpleNamespace(load=lambda: lambda model: rules)
+    entries = SimpleNamespace(select=lambda **kwargs: [entry])
+    monkeypatch.setattr(
+        metadata, "distribution", lambda name: SimpleNamespace(entry_points=entries)
+    )
+    return ck.optimize_model(model, plugin="test")
+
+
+def swish(x):
+    return x * torch.sigmoid(x)
+
+
+class Swish(torch.nn.Module):
+    def __init__(self, scale=1):
+        super().__init__()
+        self.scale = scale
+
+    def forward(self, x):
+        return swish(x) * self.scale
+
+
+@torch.inference_mode()
+def test_fusion_class_plan_caches_graph_and_checks_every_input(monkeypatch):
+    calls = []
+
+    @ck.fusion(swish, guard=lambda x: x.numel() <= 4)
+    def fused(x):
+        calls.append(x.shape)
+        return torch.nn.functional.silu(x)
+
+    class Other(Swish):
+        pass
+
+    model = torch.nn.Sequential(Swish(), Swish(), Swish(2), Other()).eval()
+    trace = Mock(wraps=fused.rewrite)
+    monkeypatch.setattr(fused, "rewrite", trace)
+    plan = _class_plan(monkeypatch, model, {Swish: [fused]})
+    assert len(plan) == 3 and trace.call_count == 2
+    assert not calls
+    with plan.activate():
+        for size in (2, 7, 4):
+            x = torch.randn(size)
+            torch.testing.assert_close(model[0](x=x), swish(x))
+        model[1].scale = 3
+        torch.testing.assert_close(model[1](x), 3 * swish(x))
+        torch.testing.assert_close(model[2](x), 2 * swish(x))
+        torch.testing.assert_close(model[3](x), swish(x))
+    model[0](x)
+    assert calls == [(2,), (4,), (4,)]
+    assert trace.call_count == 2
+
+
+@torch.inference_mode()
+def test_repeated_fusions_and_live_child(monkeypatch):
+    class Chain(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = torch.nn.Linear(4, 4)
+
+        def forward(self, x):
+            return torch.relu(swish(swish(self.proj(x))))
+
+    calls = []
+
+    @ck.fusion(swish, guard=torch.is_floating_point)
+    def fused(x):
+        calls.append("swish")
+        return torch.nn.functional.silu(x)
+
+    @ck.fusion(lambda x: torch.relu(x), guard=torch.is_floating_point)
+    def relu(x):
+        calls.append("relu")
+        return x.clamp_min(0)
+
+    model = Chain().eval()
+    plan = _class_plan(monkeypatch, model, {Chain: [fused, relu]})
+    assert len(plan) == 1
+    model.proj = torch.nn.Linear(4, 4)
+    x = torch.randn(4)
+    expected = model(x)
+    with plan.activate():
+        torch.testing.assert_close(model(x), expected)
+    assert calls == ["swish", "swish", "relu"]
+
+
+def test_fusion_rejects_external_consumers_and_mutation_barriers():
+    @ck.fusion(swish, guard=torch.is_floating_point)
+    def fused(x):
+        return torch.nn.functional.silu(x)
+
+    def shared(x):
+        y = torch.sigmoid(x)
+        return x * y, y
+
+    def mutation(x):
+        y = torch.sigmoid(x)
+        x.add_(1)
+        return x * y
+
+    for fn in (shared, mutation):
+        assert not fused.rewrite(torch.fx.symbolic_trace(fn))
+
+
+@torch.inference_mode()
+def test_fusion_does_not_retry_launch_failure(monkeypatch):
+    @ck.fusion(swish, guard=torch.is_floating_point)
+    def broken(x):
+        raise RuntimeError("launch failed")
+
+    model = Swish().eval()
+    plan = _class_plan(monkeypatch, model, {Swish: [broken]})
+    with pytest.raises(RuntimeError, match="launch failed"), plan.activate():
+        model(torch.ones(1))
+    assert "forward" not in vars(model)
+
+
+@torch.inference_mode()
+def test_class_shorthand_skips_direct_weights_and_mutable_config(monkeypatch):
+    @ck.fusion(swish, guard=torch.is_floating_point)
+    def fused(x):
+        raise AssertionError("unexpected kernel")
+
+    model = torch.nn.Sequential(Swish(), Swish(), Swish()).eval()
+    model[0].config = {}
+    model[1].offset = torch.nn.Parameter(torch.ones(1))
+    plan = _class_plan(monkeypatch, model, {Swish: [fused]})
+    assert len(plan) == 1
+    model[2].register_buffer("state", torch.ones(1))
+    x = torch.randn(4)
+    expected = model(x)
+    with plan.activate():
+        torch.testing.assert_close(model(x), expected)
+
+
+def test_fusion_rejects_mutating_pattern():
+    @ck.fusion(lambda x: x.relu_(), guard=torch.is_floating_point)
+    def fused(x):
+        return torch.relu(x)
+
+    with pytest.raises(ValueError, match="pure expressions"):
+        fused.rewrite(torch.fx.symbolic_trace(Swish()))
