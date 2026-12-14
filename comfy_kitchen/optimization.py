@@ -54,6 +54,10 @@ def try_weighted(layers, x, kernel):
 
 def _build(module, rule, variant):
     graph = rule.trace(module, variant)
+    # GraphModule generates code immediately. These plans are never re-traced,
+    # so don't emit fx.wrap registrations for each generated Python namespace.
+    for node in graph.nodes:
+        node.meta.pop("is_wrapped", None)
     candidate = fx.GraphModule(module, graph)
     if not rule.rewrite(candidate):
         return None
@@ -61,6 +65,8 @@ def _build(module, rule, variant):
     # The generated function runs on the live block. Never capture tensor
     # constants added by FX or plugin-specific attributes on the temporary GM.
     for node in graph.nodes:
+        # The rewrite may have added wrapped calls before recompile().
+        node.meta.pop("is_wrapped", None)
         if node.op == "call_module":
             module.get_submodule(node.target)
         elif node.op == "get_attr":

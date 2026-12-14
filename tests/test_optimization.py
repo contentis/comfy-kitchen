@@ -7,7 +7,7 @@ import pytest
 import torch
 
 import comfy_kitchen as ck
-from comfy_kitchen.optimization import Region, RegionTracer, try_weighted
+from comfy_kitchen.optimization import Region, RegionTracer, _build, try_weighted
 
 
 class Block(torch.nn.Module):
@@ -45,6 +45,48 @@ def prepare(monkeypatch, model, rewrite=replace, provider=None):
 
 def test_missing_plugin():
     assert not ck.optimize_model(Block(), plugin="ck-missing-optimizer-test")
+
+
+def twice(x):
+    return x * 2
+
+
+def negate(x):
+    return -x
+
+
+@pytest.mark.parametrize("matched", [False, True])
+def test_plan_build_does_not_register_retrace_wrappers(monkeypatch, matched):
+    from torch.fx import _symbolic_trace as fx_trace
+
+    class WrappedBlock(torch.nn.Module):
+        def forward(self, x):
+            return twice(x)
+
+    def trace(module, variant):
+        return RegionTracer(autowrap_functions=(twice,)).trace(module)
+
+    def rewrite(gm):
+        (node,) = (n for n in gm.graph.nodes if n.target is twice)
+        if matched:
+            # A rewrite can introduce wrapped nodes before the final codegen.
+            node.target = negate
+            node.meta["is_wrapped"] = True
+        return matched
+
+    registry = fx_trace._wrapped_fns_to_patch.copy()
+    monkeypatch.setattr(fx_trace, "_wrapped_fns_to_patch", registry)
+    before = set(registry)
+    module = WrappedBlock()
+    rule = Region(("default",), None, trace, rewrite, None)
+    for _ in range(3):
+        fn = _build(module, rule, "default")
+        if matched:
+            assert fn(module, torch.tensor(3)) == -3
+        else:
+            assert fn is None
+        assert module(torch.tensor(3)) == 6
+    assert set(registry) == before
 
 
 @torch.inference_mode()
