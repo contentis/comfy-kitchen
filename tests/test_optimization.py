@@ -202,3 +202,38 @@ def test_fast_guard_checks_live_structure_without_rebuilding_signature(monkeypat
     assert matches.call_count == 4
     assert signature.call_count == 2
     assert trace.call_count == 1
+
+
+def test_layer_signature_guards_nested_linears_and_keeps_weights_live():
+    from comfy_kitchen.optimization import layer_signature, layers_match
+
+    module = torch.nn.Sequential(torch.nn.Sequential(torch.nn.Linear(8, 32)))
+    saved = layer_signature(module, recursive=True)
+    module[0][0] = torch.nn.Linear(8, 32)
+    assert layers_match(module, saved)
+    module[0][0].bias = None
+    assert not layers_match(module, saved)
+    module[0][0] = torch.nn.Linear(16, 32)
+    assert not layers_match(module, saved)
+
+
+def test_replace_calls_keeps_shared_inputs_and_unrelated_mutations():
+    from comfy_kitchen.optimization import replace_calls
+
+    def forward(x, residual):
+        shared = torch.abs(x)
+        residual.add_(x)
+        return torch.sin(shared), torch.cos(shared), shared
+
+    def pair(x):
+        return torch.sin(x), torch.cos(x)
+
+    gm = torch.fx.symbolic_trace(forward)
+    outputs = [n for n in gm.graph.nodes if n.target in (torch.sin, torch.cos)]
+    replace_calls(outputs, pair, outputs[0].args, pure=(torch.abs,))
+    gm.graph.lint()
+    gm.recompile()
+    x = torch.randn(4)
+    residual = torch.zeros_like(x)
+    torch.testing.assert_close(gm(x, residual), forward(x, torch.zeros_like(x)))
+    torch.testing.assert_close(residual, x)

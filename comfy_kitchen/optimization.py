@@ -1,6 +1,7 @@
 """Model-local FX plans for explicitly selected, trusted optimizer distributions."""
 
 import logging
+import operator
 import weakref
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -44,6 +45,72 @@ class Region:
     rewrite: Callable
     signature: Callable
     matches: Callable | None = None
+
+
+def layer_signature(module, *, recursive=False):
+    """Snapshot child names, types, linear widths and bias presence without keeping weights."""
+    return tuple(
+        (
+            name,
+            type(child),
+            getattr(child, "in_features", None),
+            getattr(child, "out_features", None),
+            child is not None and child._parameters.get("bias") is not None,
+            layer_signature(child, recursive=True) if recursive and child is not None else None,
+        )
+        for name, child in module._modules.items()
+    )
+
+
+def layers_match(module, saved):
+    """Validate a layer_signature against live children without rebuilding it."""
+    children = module._modules
+    if len(children) != len(saved):
+        return False
+    for name, cls, inputs, outputs, bias, nested in saved:
+        child = children.get(name, ...)
+        if type(child) is not cls:
+            return False
+        if child is None:
+            continue
+        if inputs is not None and getattr(child, "in_features", None) != inputs:
+            return False
+        if outputs is not None and getattr(child, "out_features", None) != outputs:
+            return False
+        if (child._parameters.get("bias") is not None) != bias:
+            return False
+        if nested is not None and not layers_match(child, nested):
+            return False
+    return True
+
+
+def replace_calls(outputs, fn, args, *, before=None, pure=()):
+    """Replace matched FX outputs with one call, keeping unrelated side effects.
+
+    For multiple outputs fn must return a tuple in the same order. Only discard
+    upstream operations explicitly declared pure by the caller.
+    """
+    graph = outputs[0].graph
+    with graph.inserting_before(before if before is not None else outputs[0]):
+        call = graph.call_function(fn, args)
+        for i, old in enumerate(outputs):
+            new = call if len(outputs) == 1 else graph.call_function(operator.getitem, (call, i))
+            old.replace_all_uses_with(new)
+
+    def erase(node):
+        inputs = node.all_input_nodes
+        graph.erase_node(node)
+        for parent in inputs:
+            if (
+                not parent.users
+                and parent.op in ("call_function", "call_method")
+                and parent.target in pure
+                and parent not in outputs
+            ):
+                erase(parent)
+
+    for old in outputs:
+        erase(old)
 
 
 def try_weighted(layers, x, kernel):
