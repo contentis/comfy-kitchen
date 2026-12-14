@@ -136,7 +136,7 @@ def optimize_model(model: nn.Module, *, plugin: str, weight_provider=None) -> Op
     plan = OptimizationPlan(weight_provider)
     try:
         dist = metadata.distribution(plugin)
-        (entry,) = dist.entry_points.select(group="comfy_kitchen.optimizers.v2", name="optimize")
+        (entry,) = dist.entry_points.select(group="comfy_kitchen.optimizers.v1", name="optimize")
         targets = entry.load()(model)
         cache = {}
         # FX temporarily wraps Python functions during tracing.
