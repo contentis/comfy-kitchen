@@ -33,6 +33,7 @@ from .gated_delta import deltanet_conv_step_deferred, gated_delta_decode_deferre
 from .gated_delta import CTL_INTS as gated_delta_ctl_ints  # noqa: N811
 from .gated_delta import SLOT_MAX as gated_delta_slot_max  # noqa: N811
 from .registry import registry
+from .optimization import optimize_model
 from .sage_attention import (
     PrequantizedInt8Attention,
     int8_attention,
@@ -163,6 +164,7 @@ __all__ = [
     "set_allocation_context",
     "memmove",
     # Backend configuration
+    "optimize_model",
     "list_backends",
     "set_backend_priority",
     "enable_backend",
