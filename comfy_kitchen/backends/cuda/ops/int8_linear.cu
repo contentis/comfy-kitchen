@@ -12,6 +12,7 @@
 #include <cudaTypedefs.h>
 #else
 #include "utils.cuh"
+#include "activation_transforms.cuh"
 #include "dtype_dispatch.cuh"
 #include "input_act_codes.h"
 #include <cooperative_groups.h>
@@ -1636,7 +1637,8 @@ __device__ __forceinline__ float load_input_act(
 // RmsNorm stages the raw row first for its mean of squares), 256-point FHT per group,
 // row absmax -> scale, int8 store into `q_row` (global or shared). Returns the scale.
 // Shared by the standalone quantizer and the GEMV prologue, so both round identically.
-template<typename InputType, int BLOCK_THREADS, bool STOCHASTIC, int ACT, bool Swizzled = false>
+template<typename InputType, int BLOCK_THREADS, bool STOCHASTIC, int ACT, bool Swizzled = false,
+         typename Transform = std::nullptr_t>
 __device__ __forceinline__ float convrot64_quantize_row(
     const InputType* __restrict__ x_row,
     int8_t* q_row,
@@ -1648,7 +1650,8 @@ __device__ __forceinline__ float convrot64_quantize_row(
     float* row_buf,
     float* tmp,
     float* warp_smem,
-    float* block_smem)
+    float* block_smem,
+    Transform transform = nullptr)
 {
     constexpr int kGroupThreads = 64;
     constexpr int kGroupsInFlight = BLOCK_THREADS / kGroupThreads;
@@ -1697,6 +1700,14 @@ __device__ __forceinline__ float convrot64_quantize_row(
             x1 = active ? load_input_act<ACT>(x_row, 0, col + 1, K) : 0.0f;
             x2 = active ? load_input_act<ACT>(x_row, 0, col + 2, K) : 0.0f;
             x3 = active ? load_input_act<ACT>(x_row, 0, col + 3, K) : 0.0f;
+        }
+        if constexpr (!std::is_same_v<Transform, std::nullptr_t>) {
+            if (active) {
+                x0 = transform(x0, col);
+                x1 = transform(x1, col + 1);
+                x2 = transform(x2, col + 2);
+                x3 = transform(x3, col + 3);
+            }
         }
         buf1[Swizzled ? convrot_swizzle(base) : base] = 0.5f * (x0 + x1 + x2 - x3);
         buf1[Swizzled ? convrot_swizzle(base + 1) : base + 1] = 0.5f * (x0 + x1 - x2 + x3);
@@ -1761,6 +1772,19 @@ __global__ void quantize_int8_rowwise_convrot64_kernel(
     if (threadIdx.x == 0) {
         scales[row] = scale;
     }
+}
+
+template<int Threads, int Act>
+__global__ void quantize_int8_convrot_modulated_kernel(
+    const __nv_bfloat16* x, const __nv_bfloat16* modulation, const __nv_bfloat16* weight,
+    float eps, int8_t* q, float* scales, int k)
+{
+    extern __shared__ float smem[];
+    __shared__ float warps[Threads / kThreadsPerWarp], block;
+    const int64_t offset = int64_t(blockIdx.x) * k;
+    const float scale = convrot64_quantize_row<__nv_bfloat16, Threads, false, Act>(
+        x + offset, q + offset, k, offset, 0, weight, eps, smem, smem + k, warps, &block, Bf16Modulation{modulation});
+    if (!threadIdx.x) scales[blockIdx.x] = scale;
 }
 
 // M=1 ConvRot GEMV with the activation quantizer as its prologue: every block
@@ -2506,6 +2530,33 @@ bool launch_quantize_int8_convrot_cluster_kernel(
         throw std::runtime_error(std::string("CUDA INT8 cluster convrot quantization failed: ") + cudaGetErrorString(err));
     }
     return true;
+}
+
+void launch_quantize_int8_convrot_modulated(
+    const void* x, const void* modulation, const void* weight, float eps,
+    int8_t* q, float* scales, int rows, int k, cudaStream_t stream)
+{
+    if (!rows) return;
+    auto run = [&](auto threads, auto act) {
+        constexpr int nt = decltype(threads)::value;
+        auto kernel = comfy::quantize_int8_convrot_modulated_kernel<nt, decltype(act)::value>;
+        const int bytes = (k + (nt / 64) * 2 * comfy::kConvRotGroup) * sizeof(float);
+        if (bytes >= 48 * 1024) {
+            const auto err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+            if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
+        }
+        kernel<<<rows, nt, bytes, stream>>>(
+            static_cast<const __nv_bfloat16*>(x), static_cast<const __nv_bfloat16*>(modulation),
+            static_cast<const __nv_bfloat16*>(weight), eps, q, scales, k);
+    };
+    auto dispatch = [&](auto act) {
+        if (k <= 6144) run(std::integral_constant<int, 256>{}, act);
+        else run(std::integral_constant<int, 512>{}, act);
+    };
+    if (weight) dispatch(std::integral_constant<int, comfy::kActRmsNorm>{});
+    else dispatch(std::integral_constant<int, comfy::kActNone>{});
+    auto err = cudaGetLastError();
+    if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
 }
 
 void launch_quantize_int8_rowwise_convrot64_kernel(

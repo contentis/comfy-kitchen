@@ -52,6 +52,7 @@ __all__ = [
     "group_norm_silu_pad3d",
     "group_norm_silu_pad3d_out",
     "group_norm_stats3d",
+    "rms_gated_residual",
     "rms_adaln",
     "apply_rope",
     "apply_rope_",
@@ -79,6 +80,8 @@ __all__ = [
     "dequantize_w4a8_int8_weight",
     "fp16_linear",
     "int8_linear",
+    "int8_linear_modulated",
+    "int8_linear_rms_modulated",
     "w4a8_int8_linear",
     "w4a8_packed_linear",
     "int4_linear",
@@ -1680,30 +1683,46 @@ def quantize_w4a8_int8_weight(
     )
 
 
+_CONVROT_WORKSPACE_BYTES = 32 << 20
+
+
 def quantize_int8_convrot_staged(
     weight_2d: torch.Tensor,
     group_size: int,
     stochastic_rounding: int | None = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """ConvRot rotation with partial absmax followed by INT8 quantization."""
-    n_groups = weight_2d.shape[-1] // group_size
-    rotated = torch.empty_like(weight_2d)
-    partial_absmax = torch.empty((weight_2d.shape[0], n_groups), dtype=torch.float32, device=weight_2d.device)
-    q_2d = torch.empty_like(weight_2d, dtype=torch.int8)
-    scales_2d = torch.empty((weight_2d.shape[0], 1), dtype=torch.float32, device=weight_2d.device)
+    """Rotate groups and combine their partial maxima into one scale per row."""
+    rows, k = weight_2d.shape
+    n_groups = k // group_size
+    q = torch.empty_like(weight_2d, dtype=torch.int8)
+    scales = torch.empty((rows, 1), dtype=torch.float32, device=weight_2d.device)
+    if not weight_2d.numel():
+        return q, scales
+
+    # Stochastic weight quantization indexes RNG by the global element offset.
+    # Only deterministic wide rows can be chunked without resetting that offset.
+    chunk = rows
+    stochastic = stochastic_rounding is not None and stochastic_rounding > 0
+    if k > _CONVROT_FUSED_MAX_K and not stochastic:
+        row_bytes = k * weight_2d.element_size() + 4 * n_groups
+        chunk = min(rows, max(1, _CONVROT_WORKSPACE_BYTES // row_bytes))
+    rotated = weight_2d.new_empty((chunk, k))
+    partial = torch.empty((chunk, n_groups), dtype=torch.float32, device=weight_2d.device)
     stream_ptr = torch.cuda.current_stream(weight_2d.device).cuda_stream
-    _C.quantize_int8_convrot_staged(
-        _wrap_for_dlpack(weight_2d),
-        _wrap_for_dlpack(rotated),
-        _wrap_for_dlpack(partial_absmax),
-        _wrap_for_dlpack(q_2d),
-        _wrap_for_dlpack(scales_2d),
-        group_size,
-        stochastic_rounding is not None and stochastic_rounding > 0,
-        int(stochastic_rounding or 0),
-        stream_ptr,
-    )
-    return q_2d, scales_2d
+    for start in range(0, rows, chunk):
+        end = min(start + chunk, rows)
+        _C.quantize_int8_convrot_staged(
+            _wrap_for_dlpack(weight_2d[start:end]),
+            _wrap_for_dlpack(rotated[:end - start]),
+            _wrap_for_dlpack(partial[:end - start]),
+            _wrap_for_dlpack(q[start:end]),
+            _wrap_for_dlpack(scales[start:end]),
+            group_size,
+            stochastic,
+            int(stochastic_rounding or 0),
+            stream_ptr,
+        )
+    return q, scales
 
 
 def quantize_int8_rowwise_convrot64(
@@ -2211,6 +2230,40 @@ def _act_weight_arg(input_act, input_act_weight, device, dtype: torch.dtype) -> 
     return _empty_cuda_tensor(device, dtype)
 
 
+def int8_linear_modulated(
+    x: torch.Tensor,
+    modulation_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    out_dtype: torch.dtype = torch.bfloat16,
+    convrot: bool = False,
+    convrot_groupsize: int = 256,
+) -> torch.Tensor:
+    return int8_linear(
+        x, weight, weight_scale, bias, out_dtype, convrot, convrot_groupsize,
+        _modulation_scale=modulation_scale,
+    )
+
+
+def int8_linear_rms_modulated(
+    x: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_eps: float,
+    modulation_scale: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    out_dtype: torch.dtype = torch.bfloat16,
+    convrot: bool = False,
+    convrot_groupsize: int = 256,
+) -> torch.Tensor:
+    return int8_linear(
+        x, weight, weight_scale, bias, out_dtype, convrot, convrot_groupsize,
+        input_act_weight=norm_weight, input_act_eps=norm_eps, _modulation_scale=modulation_scale,
+    )
+
+
 def int8_linear(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -2224,6 +2277,8 @@ def int8_linear(
     input_act_eps: float = 0.0,
     residual: torch.Tensor | None = None,
     residual_scale: torch.Tensor | None = None,
+    *,
+    _modulation_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if residual is not None and residual_scale is None:
         raise ValueError("int8_linear: residual requires residual_scale")
@@ -2244,6 +2299,16 @@ def int8_linear(
         and 256 <= k_act <= _CONVROT_FUSED_MAX_K
         and _convrot_fused_shared_memory_fits(x_2d, k_act, convrot_groupsize)
     )
+    if _modulation_scale is not None:
+        if _modulation_scale.numel() != k_act:
+            raise ValueError(f"modulation_scale must contain one batch-one row of {k_act} values")
+        if input_act_weight is not None and input_act_weight.numel() != k_act:
+            raise ValueError(f"norm_weight must contain {k_act} values")
+        if not _fused_convrot_ok or not x_2d.numel():
+            if input_act_weight is not None:
+                x_2d = torch.nn.functional.rms_norm(x_2d, (k_act,), input_act_weight.reshape(-1), input_act_eps)
+            x_2d = x_2d * (1.0 + _modulation_scale.reshape(1, k_act))
+            _modulation_scale = None
     if input_act not in (None, "none") and not _fused_convrot_ok:
         x_2d = _apply_input_act(x_2d, input_act, input_act_weight, input_act_eps)
         input_act = None
@@ -2281,6 +2346,7 @@ def int8_linear(
     # The fused GEMV needs aligned weight rows and an extra shared-memory INT8 row.
     convrot_m1_supported = (
         m == 1
+        and _modulation_scale is None
         and _fused_convrot_ok
         and weight.data_ptr() % 16 == 0
         and _convrot_int8_fused_shared_memory_bytes(m, k) + k < _max_dynamic_shared_memory_per_block(x_2d)
@@ -2334,7 +2400,21 @@ def int8_linear(
         return _finish(out)
 
     # cuBLAS INT8 GEMM requires row-wise quantized activations and tensor-wise quantized weights.
-    if convrot:
+    if _modulation_scale is not None:
+        x_qdata = torch.empty((m, k), dtype=torch.int8, device=x.device)
+        x_scale = torch.empty((m, 1), dtype=torch.float32, device=x.device)
+        norm = None if input_act_weight is None else _contiguous_aligned16(input_act_weight.reshape(-1))
+        scale = _contiguous_aligned16(_modulation_scale.reshape(-1))
+        _C.quantize_int8_convrot_modulated(
+            _wrap_for_dlpack(_contiguous_aligned16(x_2d)),
+            _wrap_for_dlpack(scale),
+            None if norm is None else _wrap_for_dlpack(norm),
+            float(input_act_eps),
+            _wrap_for_dlpack(x_qdata),
+            _wrap_for_dlpack(x_scale),
+            stream_ptr,
+        )
+    elif convrot:
         # Fused wins for small K (narrow block) and large K (wide block); the
         # 5120 < K < 8192 band loses to the rotate-matmul path on both, so skip
         # it. (Real model hidden dims avoid that band anyway.)
@@ -2355,6 +2435,8 @@ def int8_linear(
                 float(input_act_eps),
                 stream_ptr,
             )
+        elif convrot_groupsize == 256 and k > _CONVROT_FUSED_MAX_K and k % 256 == 0:
+            x_qdata, x_scale = quantize_int8_convrot_staged(x_2d.contiguous(), convrot_groupsize)
         elif _should_use_convrot_fused_kernel(x_2d, k, convrot_groupsize):
             # Fused single-kernel rotation + row-wise quant (no bf16 HBM round-trip).
             x_qdata, x_scale = quantize_int8_rowwise_convrot(x_2d, convrot_groupsize)
@@ -3829,6 +3911,31 @@ def _ws_block_means(ws, p, bh, lengths):
     return qm, _ws_ksums(ws, p, bh), vm.transpose(1, 2).float() / lengths.view(1, -1, 1)
 
 
+def rms_gated_residual(activation, norm_weight, residual, gate, eps=1e-5):
+    from comfy_kitchen.backends.eager.residual import rms_gated_residual as reference
+
+    x = activation
+    width = x.shape[-1] if x.ndim else 0
+    inputs = (x, norm_weight, residual, gate)
+    if not (
+        0 < width <= 16384 and width % 4 == 0 and x.numel()
+        and residual.shape == x.shape and norm_weight.shape == (width,)
+        and 0 < gate.ndim <= x.ndim and gate.shape[-1] == gate.numel() == width
+        and all(t.dtype == torch.bfloat16 and t.device == x.device
+                and t.is_contiguous() and t.data_ptr() % 8 == 0 for t in inputs)
+        and hasattr(_C, "rms_gated_residual")
+    ):
+        return reference(*inputs, eps)
+    with torch.cuda.device(x.device):
+        out = torch.empty_like(x)
+        _C.rms_gated_residual(
+            _wrap_for_dlpack(x.view(-1, width)), _wrap_for_dlpack(norm_weight),
+            _wrap_for_dlpack(residual), _wrap_for_dlpack(gate), _wrap_for_dlpack(out),
+            eps, torch.cuda.current_stream().cuda_stream,
+        )
+    return out
+
+
 def _adaln_impl(kernel, x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor, eps: float):
     orig_shape = x.shape
     d = x.shape[-1]
@@ -5254,6 +5361,13 @@ def _build_constraints() -> dict:
             default_devices=cuda_devices,
             min_compute_capability=(7, 5),
         ),
+        "rms_gated_residual": FunctionConstraints(
+            params={
+                key: ParamConstraint(dtypes=frozenset({torch.bfloat16}))
+                for key in ("activation", "norm_weight", "residual", "gate")
+            },
+            default_devices=cuda_devices,
+        ),
         "adaln": FunctionConstraints(
             params={
                 "x": ParamConstraint(
@@ -5888,6 +6002,18 @@ def _build_constraints() -> dict:
             default_devices=cuda_devices,
             min_compute_capability=(7, 5),
         )
+        if hasattr(_C, "quantize_int8_convrot_modulated"):
+            base = constraints["int8_linear"]
+            bf16 = ParamConstraint(dtypes=frozenset({torch.bfloat16}))
+            params = {
+                **base.params,
+                "x": replace(bf16, shape_rules=(MinDims(2),)),
+                "modulation_scale": bf16,
+            }
+            constraints["int8_linear_modulated"] = replace(base, params=params)
+            constraints["int8_linear_rms_modulated"] = replace(
+                base, params={**params, "norm_weight": bf16}
+            )
         constraints["scaled_mm_nvfp4"] = FunctionConstraints(
             params={
                 "a": ParamConstraint(

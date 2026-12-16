@@ -360,6 +360,9 @@ extern "C" {
         int B, int C, int T, int H, int W, int G, float eps, int64_t row_stride,
         int dtype_code, cudaStream_t stream);
 
+    void launch_rms_gated_residual(const void*, const void*, const void*, const void*, void*,
+                                   int, int, float, cudaStream_t);
+
     // Fused AdaLN — see ops/adaln.cu. subtract_mean selects LayerNorm (true)
     // or RMSNorm (false) statistics.
     void launch_adaln_kernel(
@@ -2201,6 +2204,23 @@ void adaln(
 }
 
 // Nanobind wrapper for fused AdaLN with RMSNorm statistics
+using contiguous_gpu = nb::ndarray<nb::device::cuda, nb::c_contig>;
+
+void rms_gated_residual(contiguous_gpu x, contiguous_gpu weight, contiguous_gpu residual,
+                        contiguous_gpu gate, contiguous_gpu out, float eps, uintptr_t stream_ptr) {
+    for (auto* a : {&x, &weight, &residual, &gate, &out}) {
+        if (a->device_id() != x.device_id() || map_dtype_to_code(a->dtype()) != 2 ||
+            (reinterpret_cast<uintptr_t>(a->data()) & 7))
+            throw std::invalid_argument("rms_gated_residual requires aligned CUDA BF16 tensors");
+    }
+    if (x.ndim() != 2 || !x.shape(0) || x.shape(0) > 0x7fffffff || !x.shape(1) ||
+        x.shape(1) > 16384 || x.shape(1) % 4 || weight.size() != x.shape(1) ||
+        gate.size() != x.shape(1) || residual.size() != x.size() || out.size() != x.size())
+        throw std::invalid_argument("invalid rms_gated_residual shapes");
+    launch_rms_gated_residual(x.data(), weight.data(), residual.data(), gate.data(), out.data(),
+                              x.shape(0), x.shape(1), eps, reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
 void rms_adaln(
     nb::ndarray<nb::device::cuda> x,
     nb::ndarray<nb::device::cuda> scale,
@@ -2901,6 +2921,10 @@ extern "C" {
         int64_t num_cols,
         int input_dtype_code,
         cudaStream_t stream);
+
+    void launch_quantize_int8_convrot_modulated(
+        const void* x, const void* modulation, const void* weight, float eps,
+        int8_t* q, float* scales, int rows, int k, cudaStream_t stream);
 
     void launch_quantize_int8_rowwise_convrot64_kernel(
         const void* input,
@@ -4427,6 +4451,30 @@ void quantize_int8_convrot_staged(
         stream);
 }
 
+void quantize_int8_convrot_modulated(
+    nb::ndarray<nb::ndim<2>, nb::device::cuda, nb::c_contig> x,
+    nb::ndarray<nb::device::cuda, nb::c_contig> modulation,
+    const std::optional<nb::ndarray<nb::device::cuda, nb::c_contig>>& weight,
+    double eps,
+    nb::ndarray<int8_t, nb::ndim<2>, nb::device::cuda, nb::c_contig> q,
+    nb::ndarray<float, nb::ndim<2>, nb::device::cuda, nb::c_contig> scales,
+    uintptr_t stream_ptr) {
+    const auto m = x.shape(0), k = x.shape(1);
+    auto valid_vector = [&](const auto& t) {
+        return t.device_id() == x.device_id() && t.size() == k && map_dtype_to_code(t.dtype()) == 2;
+    };
+    if (map_dtype_to_code(x.dtype()) != 2 || !valid_vector(modulation)
+        || (weight && !valid_vector(*weight)) || q.device_id() != x.device_id()
+        || scales.device_id() != x.device_id() || m > 0x7fffffff || !k || k % 256 || k > 16384
+        || q.shape(0) != m || q.shape(1) != k || scales.shape(0) != m || scales.shape(1) != 1) {
+        throw std::runtime_error("Expected CUDA BF16 ConvRot inputs with K-element modulation and optional weight");
+    }
+    launch_quantize_int8_convrot_modulated(
+        x.data(), modulation.data(), weight ? weight->data() : nullptr, static_cast<float>(eps),
+        q.data(), scales.data(), static_cast<int>(m), static_cast<int>(k),
+        reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
 void quantize_int8_rowwise_convrot64(
     nb::ndarray<nb::ndim<2>, nb::device::cuda> input,
     nb::ndarray<int8_t, nb::ndim<2>, nb::device::cuda> output,
@@ -5555,6 +5603,10 @@ NB_MODULE(_C, m) {
           nb::arg("seed"),
           nb::arg("stream_ptr"));
 
+    m.def("quantize_int8_convrot_modulated", &quantize_int8_convrot_modulated,
+          nb::arg("input"), nb::arg("modulation_scale"), nb::arg("norm_weight").none(),
+          nb::arg("norm_eps"), nb::arg("output"), nb::arg("scales"), nb::arg("stream_ptr"));
+
     m.def("quantize_int8_rowwise_convrot64", &quantize_int8_rowwise_convrot64,
           "Fused ConvRot rowwise INT8 quantization using 64-lane FHT groups. "
           "act_code applies an activation to the input first (the comfy::kAct* "
@@ -5997,6 +6049,8 @@ NB_MODULE(_C, m) {
           nb::arg("eps"),
           nb::arg("dtype_code"),
           nb::arg("stream_ptr"));
+
+    m.def("rms_gated_residual", &rms_gated_residual);
 
     m.def("rms_adaln", &rms_adaln,
           "Fused AdaLN: rmsnorm(x) * (1 + scale) + shift",

@@ -40,6 +40,7 @@
 #include "utils.cuh"
 #include "dtype_dispatch.cuh"
 
+#include <type_traits>
 #include <limits>
 #include <stdexcept>
 
@@ -331,6 +332,51 @@ __global__ void adaln_multirow_kernel(
     }
 }
 
+// One CTA owns a row. Keep the input in registers across the reduction.
+struct alignas(8) Bf16x4 { nv_bfloat16 v[4]; };
+
+template<int Packs>
+__global__ void rms_gated_residual_kernel(
+    const Bf16x4* x, const Bf16x4* weight, const Bf16x4* residual,
+    const Bf16x4* gate, Bf16x4* out, int width, float eps)
+{
+    __shared__ float2 sums[kAdaLNWarps];
+    const int stride = width / 4;
+    const int64_t base = int64_t(blockIdx.x) * stride;
+    Bf16x4 values[Packs];
+    float sum = 0.f;
+    #pragma unroll
+    for (int i = 0; i < Packs; ++i) {
+        const int col = threadIdx.x + i * kAdaLNThreads;
+        if (col < stride) {
+            values[i] = x[base + col];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float f = to_float(values[i].v[j]);
+                sum += f * f;
+            }
+        }
+    }
+    const float total = block_reduce_sum2(make_float2(0.f, sum), sums).y;
+    const float inv = rsqrtf(total / width + eps);
+    #pragma unroll
+    for (int i = 0; i < Packs; ++i) {
+        const int col = threadIdx.x + i * kAdaLNThreads;
+        if (col < stride) {
+            const Bf16x4 w = weight[col], g = gate[col], r = residual[base + col];
+            Bf16x4 y;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                // Preserve both BF16 rounding points before adding the residual.
+                const auto n = __float2bfloat16_rn(to_float(values[i].v[j]) * inv * to_float(w.v[j]));
+                const auto product = __float2bfloat16_rn(to_float(n) * to_float(g.v[j]));
+                y.v[j] = __float2bfloat16_rn(to_float(r.v[j]) + to_float(product));
+            }
+            out[base + col] = y;
+        }
+    }
+}
+
 }  // namespace
 
 }  // namespace comfy
@@ -416,6 +462,24 @@ void launch_adaln_kernel(
     if (err != cudaSuccess)
         throw std::runtime_error(std::string("adaln kernel launch failed: ") + cudaGetErrorString(err));
 #undef LAUNCH_ADALN
+}
+
+void launch_rms_gated_residual(const void* x, const void* weight, const void* residual,
+                               const void* gate, void* out, int rows, int width,
+                               float eps, cudaStream_t stream) {
+    using namespace comfy;
+    auto run = [&](auto count) {
+        rms_gated_residual_kernel<decltype(count)::value><<<rows, kAdaLNThreads, 0, stream>>>(
+            static_cast<const Bf16x4*>(x), static_cast<const Bf16x4*>(weight),
+            static_cast<const Bf16x4*>(residual), static_cast<const Bf16x4*>(gate),
+            static_cast<Bf16x4*>(out), width, eps);
+    };
+    if (width <= 4096) run(std::integral_constant<int, 4>{});
+    else if (width <= 8192) run(std::integral_constant<int, 8>{});
+    else run(std::integral_constant<int, 16>{});
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+        throw std::runtime_error(std::string("rms_gated_residual failed: ") + cudaGetErrorString(err));
 }
 
 }  // extern "C"
