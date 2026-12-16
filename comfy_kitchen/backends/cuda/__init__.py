@@ -3941,6 +3941,8 @@ def rms_gated_residual(activation, norm_weight, residual, gate, eps=1e-5):
     inputs = (x, norm_weight, residual, gate)
     if not (
         0 < width <= 16384 and width % 4 == 0 and x.numel()
+        # A single wide row leaves one block doing the entire reduction.
+        and (width <= 8192 or x.numel() > width)
         and residual.shape == x.shape and norm_weight.shape == (width,)
         and 0 < gate.ndim <= x.ndim and gate.shape[-1] == gate.numel() == width
         and all(t.dtype == torch.bfloat16 and t.device == x.device

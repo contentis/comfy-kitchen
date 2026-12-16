@@ -28,16 +28,16 @@ def test_wide_quantizer(k, dtype, seed, cuda_available):
     assert error.item() < 0.02
 
 
-@pytest.mark.parametrize("k,staged", [(16384, False), (16640, True), (53248, True)])
-def test_wide_linear_dispatch(k, staged, seed, cuda_available):
+@pytest.mark.parametrize("k,wide", [(16384, False), (16640, True), (53248, True)])
+def test_wide_linear_dispatch(k, wide, seed, cuda_available):
     if not cuda_backend_available():
         pytest.skip("compiled CUDA backend required")
     x = torch.randn((21, k), device="cuda", dtype=torch.bfloat16)
     weight = torch.randint(-127, 128, (128, k), device=x.device, dtype=torch.int8)
     scale = torch.full((128,), 0.001, device=x.device)
-    with patch.object(cuda, "quantize_int8_convrot_staged", wraps=cuda.quantize_int8_convrot_staged) as quant:
+    with patch.object(cuda, "_quantize_wide_convrot", wraps=cuda._quantize_wide_convrot) as quant:
         result = cuda.int8_linear(x, weight, scale, convrot=True)
-    assert quant.called == staged
+    assert quant.called == wide
     q, scales = cuda.quantize_int8_convrot_staged(x, 256)
     ref = (q.float() @ weight.float().T) * scales * scale
     assert (result.float() - ref).norm() / ref.norm() < 0.025

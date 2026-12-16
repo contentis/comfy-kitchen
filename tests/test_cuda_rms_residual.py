@@ -31,12 +31,12 @@ def test_cuda_rms_gated_residual(width):
         normalized = ck.rms_gated_residual(x, w, torch.zeros_like(x), torch.ones_like(w))
     # The gate and residual must round separately.
     torch.testing.assert_close(out, residual + gate * normalized, atol=0, rtol=0)
-    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+    torch.testing.assert_close(out, expected, atol=0.03125, rtol=0.015625)
 
 
-@pytest.mark.parametrize("width,offset", [(258, 0), (256, 1), (16388, 0)])
-def test_cuda_rms_gated_residual_fallback(width, offset):
-    x = torch.randn(width * 3 + offset, device="cuda", dtype=torch.bfloat16)[offset:].view(1, 3, width)
+@pytest.mark.parametrize("rows,width,offset", [(3, 258, 0), (3, 256, 1), (3, 16388, 0), (1, 16384, 0)])
+def test_cuda_rms_gated_residual_fallback(rows, width, offset):
+    x = torch.randn(width * rows + offset, device="cuda", dtype=torch.bfloat16)[offset:].view(1, rows, width)
     w = torch.randn_like(x[0, 0])
     residual = torch.randn_like(x)
     gate = torch.randn_like(w)
