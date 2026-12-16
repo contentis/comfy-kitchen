@@ -29,9 +29,9 @@ def test_cuda_rms_gated_residual(width):
         out = ck.rms_gated_residual(x, w, residual, gate)
         native.assert_called_once()
         normalized = ck.rms_gated_residual(x, w, torch.zeros_like(x), torch.ones_like(w))
-    # FP32 reduction order may differ. The gate and residual must round separately.
+    # The gate and residual must round separately.
     torch.testing.assert_close(out, residual + gate * normalized, atol=0, rtol=0)
-    torch.testing.assert_close(out, expected, atol=0.03125, rtol=0.015625)
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("width,offset", [(258, 0), (256, 1), (16388, 0)])

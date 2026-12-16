@@ -85,3 +85,21 @@ def test_wide_dispatch_policy(monkeypatch, sm, l2):
     assert not cuda._use_wide_convrot_cluster(1, 65792, 0)
     monkeypatch.setattr(cuda, "_cuda_device_capability", lambda _: (8, 9))
     assert not cuda._use_wide_convrot_cluster(1, 32768, 0)
+
+
+@pytest.mark.parametrize("k", [16640, 65536, 65792])
+def test_wide_graph_replay_uses_current_input(k, seed):
+    if not cuda_backend_available():
+        pytest.skip("compiled CUDA backend required")
+    stream = torch.cuda.Stream()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream):
+        x = torch.zeros(3, k, device="cuda", dtype=torch.bfloat16)
+        cuda._quantize_wide_convrot(x)
+        with torch.cuda.graph(graph, stream=stream):
+            actual = cuda._quantize_wide_convrot(x)
+        for _ in range(2):
+            x.normal_()
+            graph.replay()
+            expected = cuda.quantize_int8_convrot_staged(x, 256)
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)

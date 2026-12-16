@@ -38,6 +38,7 @@
 // served by L1/L2 instead of fetching the input from DRAM again.
 
 #include "utils.cuh"
+#include "activation_transforms.cuh"
 #include "dtype_dispatch.cuh"
 
 #include <type_traits>
@@ -340,28 +341,27 @@ __global__ void rms_gated_residual_kernel(
     const Bf16x4* x, const Bf16x4* weight, const Bf16x4* residual,
     const Bf16x4* gate, Bf16x4* out, int width, float eps)
 {
-    __shared__ float2 sums[kAdaLNWarps];
+    __shared__ float sums[6];
     const int stride = width / 4;
     const int64_t base = int64_t(blockIdx.x) * stride;
     Bf16x4 values[Packs];
     float sum = 0.f;
     #pragma unroll
     for (int i = 0; i < Packs; ++i) {
-        const int col = threadIdx.x + i * kAdaLNThreads;
+        const int col = threadIdx.x + i * 128;
         if (col < stride) {
             values[i] = x[base + col];
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const float f = to_float(values[i].v[j]);
-                sum += f * f;
+                sum = __fmaf_rn(f, f, sum);
             }
         }
     }
-    const float total = block_reduce_sum2(make_float2(0.f, sum), sums).y;
-    const float inv = rsqrtf(total / width + eps);
+    const float inv = rms_rstd_from_squares(sum, width, eps, sums);
     #pragma unroll
     for (int i = 0; i < Packs; ++i) {
-        const int col = threadIdx.x + i * kAdaLNThreads;
+        const int col = threadIdx.x + i * 128;
         if (col < stride) {
             const Bf16x4 w = weight[col], g = gate[col], r = residual[base + col];
             Bf16x4 y;
@@ -469,14 +469,14 @@ void launch_rms_gated_residual(const void* x, const void* weight, const void* re
                                float eps, cudaStream_t stream) {
     using namespace comfy;
     auto run = [&](auto count) {
-        rms_gated_residual_kernel<decltype(count)::value><<<rows, kAdaLNThreads, 0, stream>>>(
+        rms_gated_residual_kernel<decltype(count)::value><<<rows, 128, 0, stream>>>(
             static_cast<const Bf16x4*>(x), static_cast<const Bf16x4*>(weight),
             static_cast<const Bf16x4*>(residual), static_cast<const Bf16x4*>(gate),
             static_cast<Bf16x4*>(out), width, eps);
     };
-    if (width <= 4096) run(std::integral_constant<int, 4>{});
-    else if (width <= 8192) run(std::integral_constant<int, 8>{});
-    else run(std::integral_constant<int, 16>{});
+    if (width <= 4096) run(std::integral_constant<int, 8>{});
+    else if (width <= 8192) run(std::integral_constant<int, 16>{});
+    else run(std::integral_constant<int, 32>{});
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess)
         throw std::runtime_error(std::string("rms_gated_residual failed: ") + cudaGetErrorString(err));

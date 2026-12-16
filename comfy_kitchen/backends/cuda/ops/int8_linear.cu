@@ -1632,6 +1632,29 @@ __device__ __forceinline__ float load_input_act(
     }
 }
 
+template<typename InputType>
+__device__ __forceinline__ float torch_rms_rstd(
+    const InputType* __restrict__ row, int K, float eps, float* buf /* >= 6 floats */)
+{
+    // Mirrors PyTorch vectorized_layer_norm_kernel<rms_norm=true>: blockDim (32, 4).
+    constexpr int kNumThreads = 128;
+    constexpr int kVec = 4;
+    const int tid = threadIdx.x;
+    float sigma2 = 0.0f;
+    if (tid < kNumThreads) {
+        const int n_vec = K / kVec;
+        for (int i = tid; i < n_vec; i += kNumThreads) {
+            const InputType* v = row + static_cast<int64_t>(i) * kVec;
+            #pragma unroll
+            for (int ii = 0; ii < kVec; ++ii) {
+                const float val = to_float(v[ii]);
+                sigma2 = __fmaf_rn(val, val, sigma2);
+            }
+        }
+    }
+    return rms_rstd_from_squares(sigma2, K, eps, buf);
+}
+
 // One row of the ConvRot quantizer, run by a whole BLOCK_THREADS block: optional input
 // activation (SwiGLU reads a [gate | up] raw row twice as wide as the K it writes;
 // RmsNorm stages the raw row first for its mean of squares), 256-point FHT per group,
@@ -1670,7 +1693,11 @@ __device__ __forceinline__ float convrot64_quantize_row(
     // row_buf; the FHT loop reads its 256-wide slice and overwrites it two stages
     // later, with __syncthreads between, so nothing is clobbered early.
     float rstd = 1.0f;
-    if constexpr (ACT == kActRmsNorm) {
+    constexpr bool modulated = !std::is_same_v<Transform, std::nullptr_t>;
+    if constexpr (ACT == kActRmsNorm && modulated) {
+        static_assert(BLOCK_THREADS >= 128);
+        rstd = torch_rms_rstd(x_row, K, act_eps, warp_smem);
+    } else if constexpr (ACT == kActRmsNorm) {
         float sum_sq = 0.0f;
         for (int col = tid; col < K; col += BLOCK_THREADS) {
             const float v = to_float(x_row[col]);
@@ -1691,17 +1718,21 @@ __device__ __forceinline__ float convrot64_quantize_row(
 
         float x0, x1, x2, x3;
         if constexpr (ACT == kActRmsNorm) {
-            x0 = active ? row_buf[col] * rstd * to_float(act_weight[col]) : 0.0f;
-            x1 = active ? row_buf[col + 1] * rstd * to_float(act_weight[col + 1]) : 0.0f;
-            x2 = active ? row_buf[col + 2] * rstd * to_float(act_weight[col + 2]) : 0.0f;
-            x3 = active ? row_buf[col + 3] * rstd * to_float(act_weight[col + 3]) : 0.0f;
+            auto normalized = [&](int i) {
+                const float v = modulated ? to_float(x_row[i]) : row_buf[i];
+                return v * rstd * to_float(act_weight[i]);
+            };
+            x0 = active ? normalized(col) : 0.f;
+            x1 = active ? normalized(col + 1) : 0.f;
+            x2 = active ? normalized(col + 2) : 0.f;
+            x3 = active ? normalized(col + 3) : 0.f;
         } else {
             x0 = active ? load_input_act<ACT>(x_row, 0, col, K) : 0.0f;
             x1 = active ? load_input_act<ACT>(x_row, 0, col + 1, K) : 0.0f;
             x2 = active ? load_input_act<ACT>(x_row, 0, col + 2, K) : 0.0f;
             x3 = active ? load_input_act<ACT>(x_row, 0, col + 3, K) : 0.0f;
         }
-        if constexpr (!std::is_same_v<Transform, std::nullptr_t>) {
+        if constexpr (modulated) {
             if (active) {
                 x0 = transform(x0, col);
                 x1 = transform(x1, col + 1);
@@ -1908,44 +1939,6 @@ __device__ __forceinline__ float torch_silu(float x)
     float y;
     asm("div.rn.f32 %0, %1, %2;" : "=f"(y) : "f"(x), "f"(denom));
     return y;
-}
-
-template<typename InputType>
-__device__ __forceinline__ float torch_rms_rstd(
-    const InputType* __restrict__ row, int K, float eps, float* buf /* >= 6 floats */)
-{
-    // Mirrors PyTorch vectorized_layer_norm_kernel<rms_norm=true>: blockDim (32, 4).
-    constexpr int kNumThreads = 128;
-    constexpr int kVec = 4;
-    const int tid = threadIdx.x;
-    float sigma2 = 0.0f;
-    if (tid < kNumThreads) {
-        const int n_vec = K / kVec;
-        for (int i = tid; i < n_vec; i += kNumThreads) {
-            const InputType* v = row + static_cast<int64_t>(i) * kVec;
-            #pragma unroll
-            for (int ii = 0; ii < kVec; ++ii) {
-                const float val = to_float(v[ii]);
-                sigma2 = __fmaf_rn(val, val, sigma2);
-            }
-        }
-        for (int offset = kThreadsPerWarp / 2; offset > 0; offset >>= 1) {
-            sigma2 = sigma2 + __shfl_down_sync(0xffffffffu, sigma2, offset);
-        }
-    }
-    const int lane = tid & (kThreadsPerWarp - 1);
-    const int wid = tid >> 5;
-    // inter-warp merge over warps 0..3 in torch's order
-    for (int offset = 2; offset > 0; offset /= 2) {
-        if (lane == 0 && wid >= offset && wid < 2 * offset) buf[wid - offset] = sigma2;
-        __syncthreads();
-        if (lane == 0 && wid < offset) sigma2 = sigma2 + buf[wid];
-        __syncthreads();
-    }
-    // IEEE divide like torch's; --use_fast_math would make it approximate
-    if (tid == 0) buf[4] = __fdiv_rn(sigma2, static_cast<float>(K));
-    __syncthreads();
-    return rsqrtf(buf[4] + eps);
 }
 
 template<typename InputType, int CL, int ACT, int MaxPasses = kClusterQuantMaxPasses>
