@@ -1477,6 +1477,28 @@ def convrot_w4a4_linear(
     return out[: x2d.shape[0]].reshape(*orig_shape[:-1], qweight.shape[0])
 
 
+def _use_wide_convrot_cluster(m: int, k: int, device: int) -> bool:
+    if not (0 < m <= 0x7fffffff // 4 and k <= 65536) or _cuda_device_capability(device)[0] < 9:
+        return False
+    # Prefer one launch for decode. Otherwise the staged pair can use more
+    # independent blocks while BF16 input, rotation and INT8 output fit in L2.
+    return m * 3 <= _cuda_device_multiprocessor_count(device) or m * k * 5 >= _cuda_device_l2_bytes(device)
+
+
+def _quantize_wide_convrot(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    m, k = x.shape
+    if hasattr(_C, "quantize_int8_convrot_wide") and _use_wide_convrot_cluster(m, k, x.get_device()):
+        q = torch.empty_like(x, dtype=torch.int8)
+        scales = torch.empty((m, 1), dtype=torch.float32, device=x.device)
+        if _C.quantize_int8_convrot_wide(
+            _wrap_for_dlpack(x), _wrap_for_dlpack(q), _wrap_for_dlpack(scales),
+            torch.cuda.current_stream(x.device).cuda_stream,
+        ):
+            return q, scales
+        del q, scales
+    return quantize_int8_convrot_staged(x, 256)
+
+
 def quantize_int8_rowwise_convrot(
     x_2d: torch.Tensor,
     group_size: int,
@@ -2436,7 +2458,7 @@ def int8_linear(
                 stream_ptr,
             )
         elif convrot_groupsize == 256 and k > _CONVROT_FUSED_MAX_K and k % 256 == 0:
-            x_qdata, x_scale = quantize_int8_convrot_staged(x_2d.contiguous(), convrot_groupsize)
+            x_qdata, x_scale = _quantize_wide_convrot(x_2d.contiguous())
         elif _should_use_convrot_fused_kernel(x_2d, k, convrot_groupsize):
             # Fused single-kernel rotation + row-wise quant (no bf16 HBM round-trip).
             x_qdata, x_scale = quantize_int8_rowwise_convrot(x_2d, convrot_groupsize)

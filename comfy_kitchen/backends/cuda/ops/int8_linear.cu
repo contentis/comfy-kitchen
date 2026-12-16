@@ -1863,7 +1863,7 @@ __global__ void __launch_bounds__(kFusedGemvThreads) int8_gemv_convrot_fused_ker
     }
 }
 
-// Decode-shape (M <= 16) ConvRot quantizer in one launch: the row is split over a
+// ConvRot quantizer in one launch: the row is split over a
 // cluster of CL blocks (8 groups of 256 per block per pass), each block rotates its
 // groups into registers, the row absmax is exchanged over DSMEM, and the same
 // registers are quantized. Numerically identical to the staged rotate+quantize pair
@@ -1948,7 +1948,7 @@ __device__ __forceinline__ float torch_rms_rstd(
     return rsqrtf(buf[4] + eps);
 }
 
-template<typename InputType, int CL, int ACT>
+template<typename InputType, int CL, int ACT, int MaxPasses = kClusterQuantMaxPasses>
 __global__ void CLUSTER_DIMS(CL) __launch_bounds__(kClusterQuantThreads)
 quantize_int8_convrot_cluster_kernel(
     const InputType* __restrict__ x,
@@ -1986,10 +1986,10 @@ quantize_int8_convrot_cluster_kernel(
         rstd = torch_rms_rstd<InputType>(in_row, K, act_eps, norm_buf);
     }
 
-    float y[kClusterQuantMaxPasses][4];
+    float y[MaxPasses][4];
     float abs_max = 0.0f;
     #pragma unroll
-    for (int p = 0; p < kClusterQuantMaxPasses; ++p) {
+    for (int p = 0; p < MaxPasses; ++p) {
         if (p >= passes) break;
         const int group = p * kSlots + rank * kClusterQuantGroups + sub;
         const bool active = group < n_groups;
@@ -2056,7 +2056,7 @@ quantize_int8_convrot_cluster_kernel(
         scales[row] = scale;
     }
     #pragma unroll
-    for (int p = 0; p < kClusterQuantMaxPasses; ++p) {
+    for (int p = 0; p < MaxPasses; ++p) {
         if (p >= passes) break;
         const int group = p * kSlots + rank * kClusterQuantGroups + sub;
         if (group >= n_groups) continue;
@@ -2530,6 +2530,31 @@ bool launch_quantize_int8_convrot_cluster_kernel(
         throw std::runtime_error(std::string("CUDA INT8 cluster convrot quantization failed: ") + cudaGetErrorString(err));
     }
     return true;
+}
+
+// Four blocks per row balance reduction cost and register pressure on wide inputs.
+bool launch_wide_convrot(const void* x, int8_t* q, float* scales, int m, int k, int dtype,
+                         cudaStream_t stream) {
+    using namespace comfy;
+    constexpr int blocks = 4;
+    constexpr int passes = 8;
+    if (k > blocks * passes * kClusterQuantGroups * kConvRotGroup) return false;
+    bool supported = false;
+    DISPATCH_FP_DTYPE(dtype, InputType, [&] {
+        auto kernel = quantize_int8_convrot_cluster_kernel<InputType, blocks, kActNone, passes>;
+        // A wheel may contain only pre-Hopper PTX even when the GPU supports clusters.
+        cudaFuncAttributes attr{};
+        const auto status = cudaFuncGetAttributes(&attr, kernel);
+        if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+        if (attr.ptxVersion < 90) return;
+        kernel<<<m * blocks, kClusterQuantThreads, 0, stream>>>(
+            static_cast<const InputType*>(x), nullptr, 0.f, q, scales, k);
+        const auto err = cudaGetLastError();
+        if (err == cudaErrorInvalidClusterSize) return;
+        if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
+        supported = true;
+    });
+    return supported;
 }
 
 void launch_quantize_int8_convrot_modulated(

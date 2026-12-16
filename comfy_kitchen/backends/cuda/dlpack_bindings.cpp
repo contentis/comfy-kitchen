@@ -2922,6 +2922,8 @@ extern "C" {
         int input_dtype_code,
         cudaStream_t stream);
 
+    bool launch_wide_convrot(const void*, int8_t*, float*, int, int, int, cudaStream_t);
+
     void launch_quantize_int8_convrot_modulated(
         const void* x, const void* modulation, const void* weight, float eps,
         int8_t* q, float* scales, int rows, int k, cudaStream_t stream);
@@ -4402,6 +4404,21 @@ void rotate_int8_convrot_weight(
         stream);
 }
 
+bool quantize_int8_convrot_wide(
+    nb::ndarray<nb::ndim<2>, nb::device::cuda, nb::c_contig> x,
+    nb::ndarray<int8_t, nb::ndim<2>, nb::device::cuda, nb::c_contig> q,
+    nb::ndarray<float, nb::ndim<2>, nb::device::cuda, nb::c_contig> scales,
+    uintptr_t stream_ptr) {
+    const auto m = x.shape(0), k = x.shape(1);
+    const int dtype = map_dtype_to_code(x.dtype());
+    if (!m || m > 0x7fffffff / 4 || !k || k % 256 || k > 0x7fffffff
+        || dtype < 0 || dtype > 2 || q.device_id() != x.device_id() || scales.device_id() != x.device_id()
+        || q.shape(0) != m || q.shape(1) != k || scales.shape(0) != m || scales.shape(1) != 1)
+        throw std::invalid_argument("Invalid wide ConvRot tensors");
+    return launch_wide_convrot(x.data(), q.data(), scales.data(), m, k, dtype,
+                               reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
 void quantize_int8_convrot_staged(
     nb::ndarray<nb::ndim<2>, nb::device::cuda> input,
     nb::ndarray<nb::ndim<2>, nb::device::cuda> rotated,
@@ -5591,6 +5608,7 @@ NB_MODULE(_C, m) {
           nb::arg("group_size"),
           nb::arg("stream_ptr"));
 
+    m.def("quantize_int8_convrot_wide", &quantize_int8_convrot_wide);
     m.def("quantize_int8_convrot_staged", &quantize_int8_convrot_staged,
           "ConvRot rotation with partial absmax followed by INT8 rowwise quantization",
           nb::arg("input"),
